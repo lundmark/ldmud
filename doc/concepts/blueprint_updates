@@ -3,8 +3,9 @@ CONCEPT
 
 DESCRIPTION
         update_blueprint() changes programs and variable layouts of existing
-        ordinary LPC objects. It preserves object identity, retained live
-        values, inventory/environment links, heartbeats, and callouts. The
+        LPC objects, including connected interactives and members of shadow
+        chains. It preserves object identity, retained live values,
+        inventory/environment links, heartbeats, and callouts. The
         complete selected cohort is prepared before any program is installed.
         A precommit incompatibility leaves that cohort unchanged.
 
@@ -42,12 +43,31 @@ DESCRIPTION
         and Python function/variable iterators (even exhausted ones) remain
         blockers. Lightweight objects and their handles are not migrated.
 
-        Only ordinary blueprints and same-family ordinary clones qualify.
-        Interactive, shadowing, shadowed, replaced, virtual, master, primary
-        and backup simul-efun objects are excluded. Pending replace_program()
-        work anywhere in the family conflicts with the request. These checks
-        apply again at execution; creating an unsupported dependency after
-        submission can make the deferred attempt fail.
+        Interactive connections retain pending input_to handlers, including
+        string function names and supported named closures, closure prompts,
+        modify_command objects, editor sessions, snoop links, command/action
+        sentences, heartbeats, and callouts. These references use the same
+        named-handle and live-closure validation as ordinary object state;
+        an inline closure retained by an interactive remains a LIVE_CLOSURE
+        blocker. After installation, catch_tell discovery is re-enabled for
+        every interactive updated directly or present in an affected shadow
+        chain.
+
+        Blueprints and same-family clones qualify whether they are interactive,
+        shadowing, or shadowed. Every shadow in an affected chain is checked
+        against the shadowed base object, using both resulting programs and
+        their inherited functions. A no_shadow base or a nomask base function
+        defined by any shadow rejects the complete cohort as
+        SHADOW_INCOMPATIBLE. This accounts for several chain members being
+        updated together and is repeated at final precommit validation. The
+        master's query_allow_shadow() (and any victim query_prevent_shadow()
+        check it performs) is not called again for an existing chain.
+
+        Replaced, virtual, master, primary and backup simul-efun objects remain
+        excluded. Pending replace_program() work anywhere in the family
+        conflicts with the request. These checks apply again at execution;
+        creating an unsupported dependency after submission can make the
+        deferred attempt fail.
 
 SOURCE AND SELECTION
         A string source names an already loaded blueprint. The driver pins
@@ -124,6 +144,9 @@ DIAGNOSTICS
         and explicit dispatch when needed. Removed-variable evidence remains
         available on completed and ordinarily failed requests. A completed
         schema pass also survives a later diagnostic allocation failure.
+        SHADOW_INCOMPATIBLE instance rows identify the shadow whose resulting
+        program violates the base object's no_shadow or nomask rules. A nomask
+        row also names the clashing function.
 
         Independent safe reasons are collected after ordinary incompatibility.
         Diagnostics are bounded, not an unqualified exhaustive scan after an

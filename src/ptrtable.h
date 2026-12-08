@@ -25,9 +25,13 @@ struct pointer_record
 
 extern struct pointer_table * new_pointer_table(void);
 extern void free_pointer_table(struct pointer_table *ptable);
+extern size_t pointer_table_bytes(size_t entries);
 extern struct pointer_table * push_new_pointer_table(void);
 extern struct pointer_record * find_add_pointer(struct pointer_table *ptable, void *pointer, Bool bAdd);
 extern struct pointer_record * register_pointer(struct pointer_table *ptable, void *pointer);
+#ifdef GC_SUPPORT
+extern void note_pointer_table_refs(struct pointer_table *ptable);
+#endif
 
 #define lookup_pointer(ptable, p) find_add_pointer(ptable, p, MY_FALSE)
 

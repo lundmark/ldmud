@@ -17,6 +17,7 @@
 #include "efuns.h"
 #include "array.h"
 #include "closure.h"
+#include "comm.h"
 #include "backend.h"
 #include "exec.h"
 #include "gcollect.h"
@@ -147,6 +148,7 @@ typedef struct update_diagnostic_s
     p_int candidate_generation;
     Bool blueprint;
     Bool variable;
+    Bool shadow_function;
     size_t key_size;
     char object[MAXPATHLEN + 2];
     char key[SCHEMA_NAMED_KEY_SIZE];
@@ -163,6 +165,7 @@ typedef struct program_update_request_s
     object_t *owner;              /* Non-owning; destruction unlinks it. */
     program_t *source_program;    /* Exact generation, independently pinned. */
     program_t *candidate;         /* Unpublished program, independently rooted. */
+    struct pointer_table *cohort; /* Objects receiving the candidate program. */
     program_update_variables_t *variables;
     svalue_t roots[UPDATE_NUM_ROOTS];
     p_int id;
@@ -524,6 +527,11 @@ release_inputs (program_update_request_t *request)
 {
     int i;
     release_variables(request);
+    if (request->cohort)
+    {
+        free_pointer_table(request->cohort);
+        request->cohort = NULL;
+    }
     for (i = UPDATE_SOURCE; i < UPDATE_NUM_ROOTS; i++)
     {
         free_svalue(&request->roots[i]);
@@ -708,7 +716,7 @@ object_problem(object_t *object, string_t *origin, Bool source,
     const char *name, *program_name;
     size_t length;
     replace_ob_t *replacement;
-    if (!object || object->flags & (O_DESTRUCTED | O_REPLACED | O_SHADOW)
+    if (!object || object->flags & (O_DESTRUCTED | O_REPLACED)
      || object == master_ob || object == simul_efun_object)
     {
         *reason = "unsupported object.";
@@ -845,7 +853,7 @@ program_update_compilation_valid (void)
      || active->roots[UPDATE_SOURCE].type != T_OBJECT)
         return MY_FALSE;
     source = active->roots[UPDATE_SOURCE].u.ob;
-    if (!(source->flags & (O_DESTRUCTED | O_REPLACED | O_SHADOW | O_CLONE))
+    if (!(source->flags & (O_DESTRUCTED | O_REPLACED | O_CLONE))
      && source->prog == active->source_program
      && active->source_program->blueprint == source
      && same_family(source, active->roots[UPDATE_ORIGIN].u.str))
@@ -1039,6 +1047,169 @@ validate_targets (program_update_request_t *request, Bool admission)
             request_error(request, "VARIABLE_STORAGE_LIMIT", "variable storage limit exceeded.");
     }
 } /* validate_targets() */
+
+static object_t *
+shadow_chain_base(object_t *ob)
+
+/* Return the original victim at the bottom of <ob>'s shadow chain. */
+
+{
+    while (ob->flags & O_SHADOW && O_GET_SHADOW(ob)->shadowing)
+        ob = O_GET_SHADOW(ob)->shadowing;
+    return ob;
+} /* shadow_chain_base() */
+
+static int
+lowest_shadow_cohort_member(program_update_request_t *request, object_t *ob,
+                            size_t *work, object_t **base)
+
+/* Return 1 if <ob> is the first cohort member in its shadow chain, 0 if a
+ * lower cohort member exists or it has no chain, and -1 if <work> is spent.
+ * Store the chain base for a lowest member in <base>, if requested.
+ */
+
+{
+    object_t *member;
+
+    if (base)
+        *base = NULL;
+    if (!(ob->flags & O_SHADOW))
+        return 0;
+    member = ob;
+    while (member->flags & O_SHADOW && O_GET_SHADOW(member)->shadowing)
+    {
+        if (work && !*work)
+            return -1;
+        if (work)
+            (*work)--;
+        member = O_GET_SHADOW(member)->shadowing;
+        if (lookup_pointer(request->cohort, member))
+            return 0;
+    }
+    if (base)
+        *base = member;
+    return 1;
+} /* lowest_shadow_cohort_member() */
+
+static void
+prepare_shadow_neighbors(program_update_request_t *request, object_t *ob)
+
+/* Load the base and every member of the shadow chain containing <ob>.
+ * The selected object itself was loaded by target validation.
+ */
+
+{
+    object_t *member;
+
+    if (!(ob->flags & O_SHADOW))
+        return;
+    member = shadow_chain_base(ob);
+    for (;;)
+    {
+        object_t *next;
+        if (member->flags & O_DESTRUCTED)
+            break;
+        if (!request->budget.work)
+            request_error(request, "RUNTIME_DEPENDENCY_LIMIT",
+                          "shadow dependency work limit exceeded.");
+        request->budget.work--;
+        if (O_PROG_SWAPPED(member)
+         && (SWAP_TEST_FAIL(request, 4) || load_ob_from_swap(member) < 0))
+            object_error(request, member, "SWAP_FAILED",
+                         "cannot unswap shadow-chain object.");
+        if (!(member->flags & O_SHADOW)
+         || !(next = O_GET_SHADOW(member)->shadowed_by))
+            break;
+        member = next;
+    }
+} /* prepare_shadow_neighbors() */
+
+static object_t *
+next_cohort_candidate(program_update_request_t *request, vector_t *targets,
+                      object_t **cursor, size_t *index)
+
+/* Return the next selected clone which will receive the candidate program. */
+
+{
+    program_t *candidate = request->source_from_path
+                           ? request->candidate : request->source_program;
+
+    while (targets || *cursor)
+    {
+        object_t *object;
+
+        if (targets)
+        {
+            if (*index == VEC_SIZE(targets))
+                return NULL;
+            object = targets->item[*index].type == T_OBJECT
+                     ? targets->item[*index].u.ob : NULL;
+            (*index)++;
+        }
+        else
+        {
+            object = *cursor;
+            *cursor = object->next_all;
+        }
+        if (!object || object->flags & O_DESTRUCTED || !(object->flags & O_CLONE)
+         || object->prog == candidate
+         || (!targets && !same_family(object, request->roots[UPDATE_ORIGIN].u.str)))
+            continue;
+        return object;
+    }
+    return NULL;
+} /* next_cohort_candidate() */
+
+static void
+prepare_shadow_cohort_member(program_update_request_t *request, object_t *ob)
+
+/* Prepare the chain only from its lowest cohort member. */
+
+{
+    int lowest = lowest_shadow_cohort_member(request, ob,
+                                             &request->budget.work, NULL);
+
+    if (lowest < 0)
+        request_error(request, "RUNTIME_DEPENDENCY_LIMIT",
+                      "shadow dependency work limit exceeded.");
+    if (lowest)
+        prepare_shadow_neighbors(request, ob);
+} /* prepare_shadow_cohort_member() */
+
+static void
+prepare_update_cohort(program_update_request_t *request)
+
+/* Record exactly the objects which will receive the candidate. The table is
+ * prepared before diagnostics and retained through final validation, so pair
+ * checks account for both sides changing without quadratic target scans.
+ */
+
+{
+    vector_t *targets = request->explicit_selection
+                        ? request->roots[UPDATE_TARGETS].u.vec : NULL;
+    object_t *object, *cursor = obj_list;
+    size_t index = 0;
+
+    assert(!request->cohort);
+    request_bytes(request, pointer_table_bytes(request->matched + 1));
+    PIPELINE_TEST_STEP(request, "update cohort allocation", MY_TRUE);
+    request->cohort = new_pointer_table();
+    if (!request->cohort)
+        outofmemory("blueprint update cohort");
+    if (request->source_from_path)
+    {
+        object = request->roots[UPDATE_SOURCE].u.ob;
+        register_pointer(request->cohort, object);
+    }
+    while ((object = next_cohort_candidate(request, targets, &cursor, &index)))
+        register_pointer(request->cohort, object);
+    if (request->source_from_path)
+        prepare_shadow_cohort_member(request, request->roots[UPDATE_SOURCE].u.ob);
+    cursor = obj_list;
+    index = 0;
+    while ((object = next_cohort_candidate(request, targets, &cursor, &index)))
+        prepare_shadow_cohort_member(request, object);
+} /* prepare_update_cohort() */
 
 static void
 describe_schemas (program_update_request_t *request)
@@ -1252,7 +1423,8 @@ diagnostic_work(diagnostic_capture_t *capture)
 
 static void
 capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
-                   const char *code, const char *message, named_binding_t *binding)
+                   const char *code, const char *message,
+                   named_binding_t *binding, string_t *function)
 
 /* Called with a live owner and stable weak inventory. Copy bytes only. */
 
@@ -1269,6 +1441,7 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
     if (capture->limit) return;
     if (length + slash >= sizeof(row->object)
      || (binding && binding->key_size > sizeof(row->key))
+     || (function && mstrsize(function) + 1 > sizeof(row->key))
      || capture->count >= SIZE_MAX / UPDATE_DIAGNOSTIC_BYTES)
     {
         capture->limit = "REPORT_SIZE_LIMIT";
@@ -1287,7 +1460,9 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
     row = &request->diagnostics[capture->count++];
     *row = (update_diagnostic_t){ .code = code, .message = message,
         .blueprint = !(ob->flags & O_CLONE),
-        .old_generation = ob->flags & O_SWAPPED ? 0 : ob->prog->schema_generation,
+        .old_generation = ob->flags & O_SWAPPED
+                       || !lookup_pointer(request->cohort, ob)
+                          ? 0 : ob->prog->schema_generation,
         .candidate_generation = request->candidate_generation };
     if (slash) row->object[0] = '/';
     memcpy(row->object + slash, get_txt(ob->name), length + 1);
@@ -1296,6 +1471,12 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
         row->variable = binding->variable;
         row->key_size = binding->key_size;
         memcpy(row->key, binding->key, binding->key_size);
+    }
+    else if (function)
+    {
+        row->shadow_function = MY_TRUE;
+        row->key_size = mstrsize(function) + 1;
+        memcpy(row->key, get_txt(function), row->key_size);
     }
 }
 
@@ -1333,6 +1514,81 @@ existing_report_field(mapping_t *map, const char *name)
     return get_map_value(map, &key);
 }
 
+static program_t *
+post_update_program(program_update_request_t *request, object_t *ob)
+
+/* Return the program <ob> will have if this request commits. */
+
+{
+    if (request->cohort && lookup_pointer(request->cohort, ob))
+        return request->source_from_path ? request->candidate
+                                         : request->source_program;
+    return ob->prog;
+} /* post_update_program() */
+
+static void
+capture_shadow_pair(diagnostic_capture_t *capture, object_t *shadow,
+                    object_t *victim)
+
+/* Validate one post-update shadow against the chain's base object. */
+
+{
+    program_t *shadow_program, *victim_program;
+    enum shadow_program_result result;
+    string_t *function;
+    size_t work;
+
+    if (!shadow || !victim
+     || shadow->flags & O_DESTRUCTED || victim->flags & O_DESTRUCTED)
+        return;
+    shadow_program = post_update_program(capture->request, shadow);
+    victim_program = post_update_program(capture->request, victim);
+    work = (size_t)shadow_program->num_function_names + 1;
+    if (capture->request->budget.work < work)
+    {
+        capture->request->budget.work = 0;
+        capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+        return;
+    }
+    capture->request->budget.work -= work;
+    result = validate_shadow_programs(shadow_program, victim_program, &function);
+    if (result == SHADOW_PROGRAM_NO_SHADOW)
+        capture_diagnostic(capture, shadow, "SHADOW_INCOMPATIBLE",
+                           "Post-update shadow chain has a no_shadow base program.", NULL, NULL);
+    else if (result == SHADOW_PROGRAM_NOMASK)
+        capture_diagnostic(capture, shadow, "SHADOW_INCOMPATIBLE",
+                           "Post-update shadow clashes with a nomask base function.", NULL, function);
+} /* capture_shadow_pair() */
+
+static void
+capture_shadow_diagnostics(diagnostic_capture_t *capture, object_t *ob)
+
+/* Check an affected chain once, from every shadow against its base object. */
+
+{
+    object_t *base, *member;
+    int lowest;
+
+    lowest = lowest_shadow_cohort_member(capture->request, ob,
+                                         &capture->request->budget.work, &base);
+    if (lowest < 0)
+    {
+        capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+        return;
+    }
+    if (!lowest)
+        return;
+    member = base->flags & O_SHADOW
+             ? O_GET_SHADOW(base)->shadowed_by : NULL;
+    while (member && !capture->limit)
+    {
+        object_t *next = member->flags & O_SHADOW
+                         ? O_GET_SHADOW(member)->shadowed_by : NULL;
+        capture_shadow_pair(capture, member, base);
+        member = next;
+    }
+} /* capture_shadow_diagnostics() */
+
 static void
 capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phase)
 {
@@ -1344,7 +1600,7 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
                                         !(ob->flags & O_CLONE), MY_TRUE, &reason, request);
     if (problem)
     {
-        if (phase == 0) capture_diagnostic(capture, ob, problem, reason, NULL);
+        if (phase == 0) capture_diagnostic(capture, ob, problem, reason, NULL, NULL);
         if (!strcmp(problem, "RUNTIME_DEPENDENCY_LIMIT")) capture->limit = problem;
         return;
     }
@@ -1362,9 +1618,10 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             blocks = existing_report_field(schema, ob->flags & O_CLONE ? "blockers" : "blueprint_blockers");
             if (blocks->type == T_POINTER && VEC_SIZE(blocks->u.vec))
                 capture_diagnostic(capture, ob, "SCHEMA_INCOMPATIBLE",
-                    "This instance has incompatible schema or defaults; see its generation evidence.", NULL);
+                    "This instance has incompatible schema or defaults; see its generation evidence.", NULL, NULL);
             break;
         }
+        capture_shadow_diagnostics(capture, ob);
     }
     else if (phase == 1)
     {
@@ -1381,17 +1638,17 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
         }
         if (coroutine && first_coroutine)
             capture_diagnostic(capture, ob, "LIVE_COROUTINE",
-                               "Unfinished coroutine depends on the current program.", NULL);
+                               "Unfinished coroutine depends on the current program.", NULL, NULL);
         if (closure)
             capture_diagnostic(capture, ob, "LIVE_CLOSURE",
-                               "Live closure depends on the current program.", NULL);
+                               "Live closure depends on the current program.", NULL, NULL);
         if (coroutine && !first_coroutine)
             capture_diagnostic(capture, ob, "LIVE_COROUTINE",
-                               "Unfinished coroutine depends on the current program.", NULL);
+                               "Unfinished coroutine depends on the current program.", NULL, NULL);
 #ifdef USE_PYTHON
         if (python_program_has_handles(ob, &request->budget.work))
             capture_diagnostic(capture, ob, "PYTHON_HANDLE",
-                               "Live Python handle depends on the current program.", NULL);
+                               "Live Python handle depends on the current program.", NULL, NULL);
         if (!request->budget.work) capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
 #endif
     }
@@ -1414,7 +1671,7 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             if (python_program_has_named_binding(ob, binding, &request->budget.work))
                 capture_diagnostic(capture, ob, code,
                     ambiguous ? "Retained Python declaration has ambiguous candidate slots."
-                              : "Retained Python declaration is missing from the candidate.", binding);
+                              : "Retained Python declaration is missing from the candidate.", binding, NULL);
             if (!request->budget.work)
             {
                 capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
@@ -1430,7 +1687,7 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             if (native)
                 capture_diagnostic(capture, ob, code,
                     ambiguous ? "Retained named closure declaration has ambiguous candidate slots."
-                              : "Retained named closure declaration is missing from the candidate.", binding);
+                              : "Retained named closure declaration is missing from the candidate.", binding, NULL);
         }
     }
 }
@@ -1520,7 +1777,10 @@ describe_runtime(program_update_request_t *request)
         if (row->key_size)
         {
             put_c_string(report_field(map, "kind"), row->variable ? "variable" : "function");
-            program_schema_named_report(map, row->key, row->key_size);
+            if (row->shadow_function)
+                put_c_string(report_field(map, "name"), row->key);
+            else
+                program_schema_named_report(map, row->key, row->key_size);
         }
         request->num_runtime++;
         PIPELINE_TEST_STEP(request, "rooted instance diagnostic", MY_TRUE);
@@ -1881,6 +2141,32 @@ commit_variables (program_update_request_t *request)
         tot_alloc_object_size += ((long)candidate->num_variables - (long)old_count) * (long)sizeof(svalue_t);
         if (ob->flags & O_CLONE) request->updated++;
         else request->blueprint_updated = MY_TRUE;
+    }
+    for (program_update_variables_t *stage = request->variables; stage; stage = stage->next)
+    {
+        object_t *ob, *base;
+
+        if (stage->snapshot)
+            continue;
+        ob = stage->object.u.ob;
+        if (ob->flags & O_SHADOW)
+        {
+            int lowest = lowest_shadow_cohort_member(request, ob, NULL, &base);
+
+            assert(lowest >= 0);
+            if (!lowest)
+                continue;
+            ob = base;
+        }
+        for (;;)
+        {
+            interactive_t *ip;
+            if (O_SET_INTERACTIVE(ip, ob))
+                ip->catch_tell_activ = MY_TRUE;
+            if (!(ob->flags & O_SHADOW)
+             || !(ob = O_GET_SHADOW(ob)->shadowed_by))
+                break;
+        }
     }
     /* Freeze the outcome before any old value can run a finalizer. The family
      * remains reserved until busy is cleared after all retirement is done.
@@ -2825,6 +3111,7 @@ program_update_process (void)
                 errorf("update_blueprint(): memory pressure preparing defaults.\n");
             set_stack_gap_guard(&preparation_guard);
             preparation_guard_active = MY_TRUE;
+            prepare_update_cohort(active);
             describe_runtime(active);
             if (!strcmp(active->failure_code, "PREPARATION_PENDING"))
             {
@@ -3053,6 +3340,7 @@ program_update_count_refs (void)
     for (request = requests; request; request = request->next)
     {
         note_malloced_block_ref(request);
+        if (request->cohort) note_pointer_table_refs(request->cohort);
         if (request->diagnostics) note_malloced_block_ref(request->diagnostics);
         count_ref_in_vector(request->roots, UPDATE_NUM_ROOTS);
         for (program_update_variables_t *stage = request->variables; stage; stage = stage->next)

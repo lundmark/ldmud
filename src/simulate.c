@@ -5987,6 +5987,46 @@ f_check_compile (svalue_t *sp)
 } /* f_check_compile() */
 
 /*-------------------------------------------------------------------------*/
+enum shadow_program_result
+validate_shadow_programs (program_t *shadow, program_t *victim,
+                          string_t **function)
+
+/* Check the program rules for an existing or proposed shadow pair.
+ * Both function name tables include inherited visible functions.
+ */
+
+{
+    int i, j;
+
+    *function = NULL;
+    if (victim->flags & P_NO_SHADOW)
+        return SHADOW_PROGRAM_NO_SHADOW;
+
+    for (i = shadow->num_function_names; --i >= 0; )
+    {
+        string_t *name = get_function_header(shadow, shadow->function_names[i])->name;
+
+        if ( (j = find_function(name, victim)) >= 0 )
+        {
+            funflag_t flags = victim->functions[j];
+
+            if (flags & NAME_CROSS_DEFINED)
+            {
+                j += CROSSDEF_NAME_OFFSET(flags);
+                flags |= victim->functions[j];
+            }
+            if (flags & TYPE_MOD_NO_MASK)
+            {
+                *function = name;
+                return SHADOW_PROGRAM_NOMASK;
+            }
+        }
+    }
+
+    return SHADOW_PROGRAM_VALID;
+} /* validate_shadow_programs() */
+
+/*-------------------------------------------------------------------------*/
 static Bool
 validate_shadowing (object_t *ob)
 
@@ -5996,9 +6036,10 @@ validate_shadowing (object_t *ob)
  */
 
 {
-    int i, j;
     object_t *cob;
     program_t *shadow, *victim;
+    string_t *function;
+    enum shadow_program_result result;
     svalue_t *ret;
 
     assert(current_object.type == T_OBJECT); /* f_shadow() will make sure. */
@@ -6014,7 +6055,8 @@ validate_shadowing (object_t *ob)
 
     victim = ob->prog;
 
-    if (victim->flags & P_NO_SHADOW)
+    result = validate_shadow_programs(shadow, victim, &function);
+    if (result == SHADOW_PROGRAM_NO_SHADOW)
         errorf("shadow '%s' on '%s': Can't shadow a 'no_shadow' program.\n"
              , get_txt(cob->name), get_txt(ob->name));
 
@@ -6043,19 +6085,9 @@ validate_shadowing (object_t *ob)
         errorf("shadow '%s' on '%s': Can't shadow self.\n"
              , get_txt(cob->name), get_txt(ob->name));
 
-    /* Make sure that we don't shadow 'nomask' functions.
-     */
-    for (i = shadow->num_function_names; --i >= 0; )
-    {
-        string_t *name = get_function_header(shadow, shadow->function_names[i])->name;
-
-        if ( (j = find_function(name, victim)) >= 0
-         && victim->functions[j] & TYPE_MOD_NO_MASK )
-        {
-            errorf("shadow '%s' on '%s': Illegal to shadow 'nomask' function '%s'.\n"
-                 , get_txt(ob->name), get_txt(cob->name), get_txt(name));
-        }
-    }
+    if (result == SHADOW_PROGRAM_NOMASK)
+        errorf("shadow '%s' on '%s': Illegal to shadow 'nomask' function '%s'.\n"
+             , get_txt(cob->name), get_txt(ob->name), get_txt(function));
 
     push_ref_object(inter_sp, ob, "shadow");
     ret = apply_master(STR_QUERY_SHADOW, 1);

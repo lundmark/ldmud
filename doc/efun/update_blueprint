@@ -7,12 +7,13 @@ DESCRIPTION
         The driver must be built with --enable-blueprint-update (off by
         default); the two efuns are otherwise unavailable. Compatible requests
         install the complete selected cohort before heartbeat dispatch.
-        Object identity, retained state, inventory, and scheduling survive;
-        create(), reset(), and __INIT() are not replayed. Variables may be
-        added, removed, and reordered. Retained values and supported named
-        native/Python handles follow declaration identity into the new layout;
-        incompatible types, modifiers, signatures, inheritance, or defaults
-        fail the complete cohort. See blueprint_updates(C) for support limits.
+        Object identity, retained state, interactive connections, shadow
+        chains, inventory, and scheduling survive; create(), reset(), and
+        __INIT() are not replayed. Variables may be added, removed, and
+        reordered. Retained values and supported named native/Python handles
+        follow declaration identity into the new layout; incompatible types,
+        modifiers, signatures, inheritance, or defaults fail the complete
+        cohort. See blueprint_updates(C) for support limits.
 
         A string source must name an already loaded ordinary blueprint.
         The request captures that object and its exact program, then privately
@@ -38,9 +39,18 @@ DESCRIPTION
         caller, source, targets). Arguments and admission are revalidated
         after this callback. Invalid arguments, denied privilege, exhausted
         identifiers, and admission limits raise before assigning an ID.
-        Only ordinary objects are supported. Lightweight callers/targets and
-        special (master or primary/backup simul-efun), virtual, replaced,
-        interactive, shadowing, or shadowed objects are unsupported. Pending
+        Interactive, shadowing, and shadowed objects are supported. Pending
+        input_to handlers, supported named closure prompts, modify_command
+        objects, editor sessions, snoop links, command/action bindings,
+        heartbeats, and callouts remain attached. Inline closures remain
+        unsupported live dependencies. Every shadow in an affected chain is
+        rechecked against the shadowed base object using both resulting
+        programs and their inherited functions; no_shadow or nomask conflicts
+        fail the cohort with SHADOW_INCOMPATIBLE. The master's
+        query_allow_shadow() (and any victim query_prevent_shadow() check it
+        performs) is not called again for an existing chain. Lightweight
+        callers/targets and special (master or primary/backup simul-efun),
+        virtual, and replaced objects remain unsupported. Pending
         replace_program() work in the same family also blocks admission or
         execution.
 

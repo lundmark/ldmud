@@ -3,7 +3,7 @@
 #include "/inc/deep_eq.inc"
 #if defined(__BLUEPRINT_UPDATE__)
 object source;
-object *targets, *sides;
+object *targets;
 closure *held;
 closure done;
 int phase, request, checks;
@@ -15,8 +15,8 @@ void require(int ok, string why)
 void cleanup()
 {
     held = 0;
-    foreach (object ob : targets + sides + ({source})) if (ob) destruct(ob);
-    rm("advanced_target.c"); rm("advanced_side.c"); rm("requests-limits");
+    foreach (object ob : targets + ({source})) if (ob) destruct(ob);
+    rm("advanced_target.c"); rm("advanced_base.c"); rm("requests-limits");
 }
 void finish(int failed) { cleanup(); funcall(done, failed); }
 void next_case();
@@ -27,7 +27,10 @@ void inspect()
     if (catch(
         require(result["status"] == "failed" && blueprint_outcome(result) == code, sprintf("primary %s: %O", code, result["errors"])),
         require(result["matched"] == sizeof(targets) && !result["updated"] && !result["blueprint_updated"], "complete counts and rollback"),
-        require(targets[0].read_value() == 41, "first instance stays unchanged"); publish))
+        require(phase == 1 ? !function_exists("read_value", targets[0])
+                           : targets[0].read_value() == 41,
+                phase == 1 ? "replaced unsupported instance stays replaced"
+                           : "first instance stays unchanged"); publish))
     { finish(1); return; }
 #ifdef __BLUEPRINT_UPDATE_TESTING__
     if (phase == 3)
@@ -51,7 +54,7 @@ void inspect()
     cleanup();
     if (++phase == 4)
     {
-        msg("BLUEPRINT_REPORTS_ADVANCED: %d checks, schema, unsupported instances, cohort size and limits passed.\n", checks);
+        msg("BLUEPRINT_REPORTS_ADVANCED: %d checks, schema, replaced instances, cohort size and limits passed.\n", checks);
         funcall(done, 0);
     }
     else next_case();
@@ -59,18 +62,20 @@ void inspect()
 void next_case()
 {
     int count = phase == 2 ? 140 : 2;
-    sides = ({}); targets = ({}); held = ({});
-    write_file("advanced_target.c", "#pragma strong_types\nint value = 41;\n"
+    targets = ({}); held = ({});
+    write_file("advanced_base.c", "int base;\n", 1);
+    write_file("advanced_target.c", "#pragma strong_types\ninherit \"advanced_base\";\nint value = 41;\n"
         "mixed read_value() { return value; }\n"
-        "void start_shadow(object ob) { shadow(ob); }\n"
+        "void request_replace() { replace_program(\"advanced_base\"); }\n"
         "closure handle() { return function mixed() { return value; }; }\n", 1);
     source = load_object("advanced_target");
     for (int i = 0; i < count; i++) targets += ({clone_object(source)});
     if (phase != 1)
         foreach (object ob : targets)
             for (int i = 0; i < (phase == 3 ? 3000 : 1); i++) held += ({ob.handle()});
-    write_file("advanced_target.c", (phase == 1 || phase == 2 ? "int value = 42;\n" : "string value = \"incompatible\";\n")
-        + "mixed read_value() { return value; }\nvoid start_shadow(object ob) { shadow(ob); }\n"
+    write_file("advanced_target.c", "inherit \"advanced_base\";\n"
+        + (phase == 1 || phase == 2 ? "int value = 42;\n" : "string value = \"incompatible\";\n")
+        + "mixed read_value() { return value; }\nvoid request_replace() { replace_program(\"advanced_base\"); }\n"
           "closure handle() { return function mixed() { return value; }; }\n", 1);
 #ifdef __BLUEPRINT_UPDATE_TESTING__
     if (phase == 3) write_file("requests-limits", "10000 1000000 4000\n", 1);
@@ -78,14 +83,8 @@ void next_case()
     request = update_blueprint("advanced_target", targets);
     rm("requests-limits");
     if (phase == 1)
-    {
-        write_file("advanced_side.c", "int side;\n", 1);
         foreach (object ob : targets)
-        {
-            object side = clone_object("advanced_side");
-            sides += ({side}); ob.start_shadow(side);
-        }
-    }
+            ob.request_replace();
     call_out(#'inspect, __ALARM_TIME__ + 1);
 }
 void run(closure callback)
