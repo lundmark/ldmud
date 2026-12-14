@@ -77,6 +77,27 @@ SOURCE AND SELECTION
         The source blueprint always participates in this mode, including
         update_blueprint(path, ({})), which selects no clones.
 
+        A path-source request may pass (["loaded_parents":1]) as its third
+        argument. Its private candidate then uses each named parent's currently
+        loaded blueprint's current program, even when that blueprint is
+        replaced, replacing, or virtual. It falls back to the captured program
+        when no blueprint is loaded and never loads a missing parent. Across
+        changed graphs, normal inherit identity uses parent name plus same-name
+        source occurrence, while virtual declarations use their shared named
+        anchor. This makes distinct-inherit reorder/add/remove and changed
+        parent generations translatable without changing the legacy mode.
+        Direct normal/virtual kind changes and a same-named declaration whose
+        path changes within the same declaring program are refused. A
+        declaration moved to another declaring program is removed and added
+        with its default. Kind changes below the first inherit level are not
+        checked separately. Mapped inheritance
+        (MAPPED_INHERITANCE_UNSUPPORTED) and unproven struct layouts
+        (STRUCT_LAYOUT_CHANGED) are refused; an explicit inherited-program
+        closure into a replaced parent program is refused with
+        HANDLE_DECLARATION_REMOVED. Lightweight
+        objects are ignored and retain their old programs. Empty options and
+        loaded_parents zero retain captured-parent behavior.
+
         An object source uses that loaded blueprint's exact current program
         as its candidate. It does not compile another program or implicitly
         update the blueprint. This mode can migrate clones from older
@@ -100,7 +121,8 @@ SOURCE AND SELECTION
         efun substitutes for the report's actual migration cohort counts.
 
 REQUEST LIFETIME AND AUTHORITY
-        There are exactly two driver efuns: update_blueprint(source[,targets])
+        There are exactly two driver efuns:
+        update_blueprint(source[,targets[,options]])
         returns a positive ID, and update_blueprint_result(id) observes it.
         There is no public prepare, queue, commit, cancel, or discard operation.
         Invalid admission raises before an ID exists. The driver calls

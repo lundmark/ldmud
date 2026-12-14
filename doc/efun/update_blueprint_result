@@ -50,6 +50,17 @@ DESCRIPTION
         captured independently of pragma save_types; save_types is not a
         blanket prerequisite for updates.
 
+        With update_blueprint() option "loaded_parents":1, normal inherit
+        occurrence segments use stable source edges of the form
+        /n:/<parent>:<same-name-occurrence>, following the leading $; virtual
+        declarations use the v:/<parent> anchor. Program names omit .c.
+        Reordering or adding distinct inherits therefore does not rename
+        retained declarations. Legacy requests keep their existing numeric
+        occurrence and dispatch spelling. A same-named declaration at a new
+        path is refused only when its declaring program is unchanged; changing
+        the declaring program produces an ordinary removal and addition.
+        Normal/virtual kind changes are checked only on direct inherits.
+
         Default mappings are conditional:
 
           kind "shared"       Copy the blueprint's prepared/current value;
@@ -91,10 +102,13 @@ DESCRIPTION
         code and optional program/name/occurrence. Flattened schema errors
         also have old_generation, candidate_generation, and role
         ("generation" or "blueprint"). Message is optional for schema rows.
-        Inheritance blockers add inherit_index (-1 for the whole graph),
+        Legacy inheritance blockers add inherit_index (-1 for the whole graph),
         old_inherit_count, and candidate_inherit_count. An identifiable edge
         also adds old_parent, candidate_parent, old_parent_generation,
         candidate_parent_generation, old_mapped, and candidate_mapped.
+        With "loaded_parents":1, an identifiable source edge instead adds
+        only old_parent and old_parent_generation, candidate_parent and
+        candidate_parent_generation, for the sides that are present.
 
         Instance rows follow the shared compiler/schema evidence. They have
         code, message, object, role ("clone" or "blueprint"), old_generation,
@@ -161,7 +175,8 @@ DESCRIPTION
 
         Schema blocker codes are MISSING_SCHEMA_METADATA, SCHEMA_DEPTH_LIMIT,
         SCHEMA_WORK_LIMIT, SCHEMA_MEMORY_LIMIT, SCHEMA_DIAGNOSTIC_LIMIT,
-        INHERITANCE_CHANGED, MAPPED_INHERITANCE_UNSUPPORTED,
+        INHERITANCE_CHANGED, INHERIT_KIND_CHANGED,
+        DECLARATION_IDENTITY_CHANGED, MAPPED_INHERITANCE_UNSUPPORTED,
         UNMATCHABLE_VARIABLE, VARIABLE_TYPE_CHANGED, VARIABLE_MODIFIERS_CHANGED,
         FUNCTION_SIGNATURE_CHANGED, FUNCTION_MODIFIERS_CHANGED,
         STRUCT_LAYOUT_CHANGED, MISSING_DEFAULT_METADATA,

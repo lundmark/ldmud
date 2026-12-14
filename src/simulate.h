@@ -13,7 +13,7 @@
 
 #ifdef USE_BLUEPRINT_UPDATE
 extern void compile_update_candidate(string_t *origin, program_t *expected,
-                                     program_t **result);
+                                     program_t **result, Bool loaded_parents);
 #endif
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
 #define COMPILE_TEST_DIAGNOSTIC 1

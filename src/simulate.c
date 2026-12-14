@@ -1859,6 +1859,7 @@ typedef struct compile_check_context_s
     size_t max_programs;
     program_t *expected; /* Borrowed from the globally rooted update request. */
     lpctype_context_t types;
+    Bool loaded_parents;
     Bool callback_failed;
     Bool resource_failed;
     compile_check_diag_t emergency; /* Reserved before entering the parser. */
@@ -2044,16 +2045,30 @@ compile_update_callback_failed (void)
 program_t *
 compile_update_find_program (string_t *name)
 
-/* Resolve only programs in the exact captured source graph. A name shared
- * by different generations is ambiguous; never select an ambient object.
- * The expected root independently owns every parent throughout hooks.
+/* Legacy mode resolves only the exact captured source graph. Loaded-parent
+ * mode first borrows the program currently run by the loaded blueprint. That
+ * pointer remains valid through epilog: programs are freed only after their
+ * destructed objects are reaped by the backend. The expected root owns every
+ * fallback parent throughout the compiler hooks.
  */
 
 {
     program_t *expected = active_compile_check_context->expected;
     program_t *found = NULL;
-    const char *normalized = make_name_sane(get_txt(name), false, true);
+    object_t *blueprint = active_compile_check_context->loaded_parents
+                          ? find_object(name) : NULL;
+    const char *normalized;
     size_t i;
+    if (blueprint)
+    {
+        if (O_PROG_SWAPPED(blueprint) && load_ob_from_swap(blueprint) < 0)
+        {
+            active_compile_check_context->resource_failed = MY_TRUE;
+            return NULL;
+        }
+        return blueprint->prog;
+    }
+    normalized = make_name_sane(get_txt(name), false, true);
     if (!normalized)
         return NULL;
     for (i = 0; i < expected->num_inherited; i++)
@@ -2813,7 +2828,8 @@ cleanup:
 #ifdef USE_BLUEPRINT_UPDATE
 /*-------------------------------------------------------------------------*/
 void
-compile_update_candidate (string_t *origin, program_t *expected, program_t **result)
+compile_update_candidate (string_t *origin, program_t *expected,
+                          program_t **result, Bool loaded_parents)
 
 /* Compile one source file without object registration or type publication.
  * The caller roots expected independently. Transfer the successful program
@@ -2824,6 +2840,7 @@ compile_update_candidate (string_t *origin, program_t *expected, program_t **res
     compile_check_cleanup_t *cleanup = push_compile_check_cleanup();
     assert(*result == NULL);
     cleanup->ctx.expected = expected;
+    cleanup->ctx.loaded_parents = loaded_parents;
     cleanup->ctx.emergency.file = ref_mstring(origin);
     cleanup->ctx.emergency.message = new_unicode_mstring(
         "Insufficient resources while compiling update candidate.");

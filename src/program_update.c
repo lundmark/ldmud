@@ -184,6 +184,7 @@ typedef struct program_update_request_s
     char failure_message[2 * MAXPATHLEN + 256];
     time_t completed_at;
     Bool source_from_path;
+    Bool loaded_parents;
     Bool source_has_clones;
     Bool explicit_selection;
     Bool terminal;
@@ -1251,9 +1252,10 @@ describe_schemas (program_update_request_t *request)
         put_array(defaults, allocate_array(candidate->num_variables));
         if (stack_gap_guard_failed())
             errorf("update_blueprint(): memory pressure preparing source defaults.\n");
-        if (!program_schema_compare(request->source_program, candidate,
-                                    &request->roots[UPDATE_BLUEPRINT_SCHEMA],
-                                    budget, defaults->u.vec, MY_TRUE))
+        if (!program_schema_compare(
+                request->source_program, candidate,
+                &request->roots[UPDATE_BLUEPRINT_SCHEMA], budget,
+                defaults->u.vec, MY_TRUE, request->loaded_parents))
             compatible = MY_FALSE;
     }
     if (!targets)
@@ -1278,12 +1280,16 @@ describe_schemas (program_update_request_t *request)
         svalue_t *added;
         if (request->source_has_clones)
         {
-            if (!program_schema_compare(request->source_program, candidate, row, budget,
-                                        request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec, MY_FALSE))
+            if (!program_schema_compare(
+                    request->source_program, candidate, row, budget,
+                    request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec,
+                    MY_FALSE, request->loaded_parents))
                 compatible = MY_FALSE;
         }
-        else if (!program_schema_compare_blueprint(request->source_program, candidate,
-                     row, budget, &request->roots[UPDATE_BLUEPRINT_SCHEMA]))
+        else if (!program_schema_compare_blueprint(
+                     request->source_program, candidate, row, budget,
+                     &request->roots[UPDATE_BLUEPRINT_SCHEMA],
+                     request->loaded_parents))
             compatible = MY_FALSE;
         put_number(report_field(row->u.map, "blueprint"), 1);
         added = report_field(request->roots[UPDATE_BLUEPRINT_SCHEMA].u.map, "added");
@@ -1334,11 +1340,11 @@ describe_schemas (program_update_request_t *request)
             continue;
         if (count == request->target_limit + (request->source_from_path ? 1 : 0))
             errorf("update_blueprint(): schema generation limit exceeded.\n");
-        if (!program_schema_compare(object->prog, candidate,
-                               &root->u.vec->item[count++], budget,
-                               request->source_from_path
-                                   ? request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec : NULL,
-                               MY_FALSE))
+        if (!program_schema_compare(
+                object->prog, candidate, &root->u.vec->item[count++], budget,
+                request->source_from_path
+                    ? request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec : NULL,
+                MY_FALSE, request->loaded_parents))
             compatible = MY_FALSE;
         if (!budget->bytes)
             break;
@@ -1426,11 +1432,16 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
                    const char *code, const char *message,
                    named_binding_t *binding, string_t *function)
 
-/* Called with a live owner and stable weak inventory. Copy bytes only. */
+/* Called with a live owner and stable weak inventory. Resolve only bounded
+ * declaration identity and copy bytes.
+ */
 
 {
     update_diagnostic_t *row;
     program_update_request_t *request = capture->request;
+    char loaded_key[SCHEMA_NAMED_KEY_SIZE];
+    const char *key = binding ? binding->key : NULL;
+    size_t key_size = binding ? binding->key_size : 0;
     size_t length = mstrsize(ob->name);
     size_t slash = compat_mode ? 0 : 1;
     if (!capture->code)
@@ -1439,8 +1450,21 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
         capture->message = message;
     }
     if (capture->limit) return;
+    if (binding && binding->index >= 0
+     && (request->loaded_parents || binding->translated))
+    {
+        key_size = program_schema_named_key(
+            ob->prog, binding->index, binding->inherited, binding->variable,
+            loaded_key, &request->budget, request->loaded_parents);
+        if (!key_size)
+        {
+            capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+            return;
+        }
+        key = loaded_key;
+    }
     if (length + slash >= sizeof(row->object)
-     || (binding && binding->key_size > sizeof(row->key))
+     || (binding && key_size > sizeof(row->key))
      || (function && mstrsize(function) + 1 > sizeof(row->key))
      || capture->count >= SIZE_MAX / UPDATE_DIAGNOSTIC_BYTES)
     {
@@ -1469,8 +1493,8 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
     if (binding)
     {
         row->variable = binding->variable;
-        row->key_size = binding->key_size;
-        memcpy(row->key, binding->key, binding->key_size);
+        row->key_size = key_size;
+        memcpy(row->key, key, key_size);
     }
     else if (function)
     {
@@ -1481,20 +1505,34 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
 }
 
 static int
-resolve_named_binding(program_update_request_t *request, program_t *candidate,
-                      named_binding_t *binding, Bool *ambiguous)
+resolve_named_binding(program_update_request_t *request, program_t *old,
+                      program_t *candidate, named_binding_t *binding,
+                      Bool *ambiguous)
 {
-    char key[SCHEMA_NAMED_KEY_SIZE];
+    char expected[SCHEMA_NAMED_KEY_SIZE], key[SCHEMA_NAMED_KEY_SIZE];
+    size_t expected_size = binding->key_size;
     int index = -1;
     int limit = binding->variable ? candidate->num_variables : candidate->num_functions;
+    Bool recompute = request->loaded_parents || binding->translated;
     *ambiguous = MY_FALSE;
     if (binding->index < 0) return -1;
+    if (recompute)
+    {
+        expected_size = program_schema_named_key(
+            old, binding->index, binding->inherited, binding->variable,
+            expected, &request->budget, request->loaded_parents);
+        if (!expected_size)
+            return -1;
+    }
     for (int i = 0; i < limit; i++)
     {
-        size_t size = program_schema_named_key(candidate, i, binding->inherited,
-                                              binding->variable, key, &request->budget);
+        size_t size = program_schema_named_key(
+            candidate, i, binding->inherited, binding->variable, key,
+            &request->budget, request->loaded_parents);
         if (!request->budget.work) return -1;
-        if (size != binding->key_size || memcmp(key, binding->key, size)) continue;
+        if (size != expected_size
+         || memcmp(key, recompute ? expected : binding->key, size))
+            continue;
         if (index >= 0) *ambiguous = MY_TRUE;
         else index = i;
     }
@@ -1659,7 +1697,8 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             Bool ambiguous, native = MY_FALSE;
             const char *code;
             if (!diagnostic_work(capture)) return;
-            int index = resolve_named_binding(request, candidate, binding, &ambiguous);
+            int index = resolve_named_binding(request, ob->prog, candidate,
+                                              binding, &ambiguous);
             if (!request->budget.work)
             {
                 capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
@@ -1961,7 +2000,8 @@ prepare_named_bindings (program_update_request_t *request)
         for (named_binding_t *binding = ob->named_bindings; binding; binding = binding->next)
         {
             Bool ambiguous;
-            int index = resolve_named_binding(request, candidate, binding, &ambiguous);
+            int index = resolve_named_binding(request, stage->old_program,
+                                              candidate, binding, &ambiguous);
             if (!request->budget.work)
                 request_error(request, "RUNTIME_DEPENDENCY_LIMIT", "named resolution work limit exceeded.");
             if (stage->num_bindings == count)
@@ -2131,7 +2171,11 @@ commit_variables (program_update_request_t *request)
         ob->prog = candidate;
         ob->variables = stage->values;
         for (size_t i = 0; i < stage->num_bindings; i++)
+        {
             stage->bindings[i].binding->index = stage->bindings[i].index;
+            if (request->loaded_parents)
+                stage->bindings[i].binding->translated = MY_TRUE;
+        }
         if (!ob->next_named_rank) ob->next_named_rank = (p_uint)USHRT_MAX + 1;
         stage->values = old_values;
         stage->num_values = old_count;
@@ -2179,6 +2223,36 @@ commit_variables (program_update_request_t *request)
 #include "../test/t-blueprint-migration/native.inc"
 #endif
 
+static Bool
+check_options (svalue_t *option)
+
+/* Validate the options mapping; return the loaded_parents flag. */
+
+{
+    svalue_t *value;
+    size_t known = 0;
+    Bool loaded_parents = MY_FALSE;
+
+    if (!MAP_SIZE(option->u.map))
+        return MY_FALSE;
+    if (option->u.map->num_values != 1)
+        errorf("update_blueprint(): options mapping must have one value per key.\n");
+    push_c_string(inter_sp, "loaded_parents");
+    value = get_map_value(option->u.map, inter_sp);
+    pop_stack();
+    if (value != &const0)
+    {
+        known++;
+        if (value->type != T_NUMBER
+         || (value->u.number != 0 && value->u.number != 1))
+            errorf("update_blueprint(): loaded_parents option must be zero or one.\n");
+        loaded_parents = value->u.number != 0;
+    }
+    if (MAP_SIZE(option->u.map) != known)
+        errorf("update_blueprint(): unknown option.\n");
+    return loaded_parents;
+} /* check_options() */
+
 static void
 validate_capacity (program_update_request_t *self)
 
@@ -2211,7 +2285,8 @@ svalue_t *
 v_update_blueprint (svalue_t *sp, int num_arg)
 
 /* LPC efun: int update_blueprint(string|object source,
- *                                void|int|object* targets)
+ *                                void|int|object* targets,
+ *                                void|mapping options)
  *
  * Queue a deferred request using an already loaded ordinary blueprint.
  * String sources resolve an existing canonical identity; object sources
@@ -2236,6 +2311,7 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     object_t *source;
     vector_t *selection;
     size_t i, unique = 0;
+    Bool loaded_parents = MY_FALSE;
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     int pipeline_countdown = -1;
 #endif
@@ -2253,7 +2329,13 @@ v_update_blueprint (svalue_t *sp, int num_arg)
         errorf("update_blueprint(): caller has been destructed.\n");
     if (last_id == PINT_MAX)
         errorf("update_blueprint(): request identifiers exhausted.\n");
-    if (num_arg == 2 && arg[1].type == T_NUMBER && arg[1].u.number)
+    if (num_arg == 3)
+    {
+        if (arg->type != T_STRING)
+            errorf("update_blueprint(): options require a string source.\n");
+        loaded_parents = check_options(&arg[2]);
+    }
+    if (num_arg >= 2 && arg[1].type == T_NUMBER && arg[1].u.number)
         errorf("update_blueprint(): selection must be zero or an object array.\n");
     source = arg->type == T_OBJECT ? arg->u.ob : find_object(arg->u.str);
     if (!source)
@@ -2317,7 +2399,8 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     reference_prog(source->prog, "blueprint update");
     PIPELINE_TEST_STEP(request, "captured source and program", MY_FALSE);
     request->source_from_path = arg->type == T_STRING;
-    request->explicit_selection = num_arg == 2 && arg[1].type == T_POINTER;
+    request->loaded_parents = loaded_parents;
+    request->explicit_selection = num_arg >= 2 && arg[1].type == T_POINTER;
     request_bytes(request, sizeof(*request) + request->source_program->total_size
                            + mstrsize(source->load_name) + 16384);
     if (request->explicit_selection)
@@ -2366,7 +2449,7 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     validate_capacity(request);
     if (request->explicit_selection) validate_targets(request, MY_TRUE);
     if (!privilege_violation2(STR_UPDATE_BLUEPRINT, arg,
-                             num_arg == 2 ? &arg[1] : &const0, inter_sp))
+                             num_arg >= 2 ? &arg[1] : &const0, inter_sp))
         errorf("update_blueprint(): privilege denied.\n");
     if (request->canceled || !request->owner
      || request->roots[UPDATE_SOURCE].type != T_OBJECT)
@@ -3058,7 +3141,8 @@ program_update_process (void)
                 preparation_guard_active = MY_TRUE;
                 request_failure(active, "COMPILE_FAILED", "Candidate compilation failed.");
                 compile_update_candidate(active->roots[UPDATE_ORIGIN].u.str,
-                                         active->source_program, &active->candidate);
+                                         active->source_program, &active->candidate,
+                                         active->loaded_parents);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
                 report_test_countdown = -1;
 #endif
