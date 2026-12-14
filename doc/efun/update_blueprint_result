@@ -23,6 +23,25 @@ DESCRIPTION
           errors                Array of reasons and diagnostic records.
           completed_at          Driver completion time in seconds.
 
+        A request submitted with "cascade":1 has one additional field:
+
+          steps                 Parents-first array of per-family step mappings.
+
+        Each steps row has origin, status, and result. Status is "pending",
+        "completed", "failed", or "not_run". Before execution, and while a
+        step is queued, its status is "pending". An executed step's result is
+        its ordinary thirteen-field report; its id is the public cascade
+        request ID. The first row is the root step and always has a result. A
+        pending later step that has not been prepared yet and a not_run row
+        have result 0. The top-level thirteen fields describe the root step, so
+        a later dependent may fail while top-level status remains "completed";
+        inspect steps for the complete cascade outcome. Reports
+        for legacy and loaded_parents-only requests never contain steps.
+        Admission discovery, execution discovery, and all reported steps share
+        one request-storage allowance, one schema/runtime/identity work
+        allowance, and one variable-slot allowance. A step which exhausts an
+        allowance fails and leaves later rows not_run.
+
         While pending, generation/count/time fields are zero and both arrays
         are empty, including during compiler callbacks. These zeros mean
         unknown, not an empty terminal selection. Clone counts exclude the
@@ -161,6 +180,11 @@ DESCRIPTION
           SOURCE_INVALIDATED, SOURCE_CHANGED: captured source identity,
           program, or loaded blueprint values changed during preparation.
           REPLACEMENT_PENDING: same-family replace_program() conflict.
+          CASCADE_ORDER_CHANGED: a candidate inherits a cascade family whose
+          step has not run yet.
+          CASCADE_CHANGED: approved cascade family set changed before execution.
+          CASCADE_PROGRAM_LIMIT: configured cascade family cap was exceeded.
+          DEPENDENT_BLUEPRINT_MISSING: inherited family has no loaded blueprint.
           SHADOW_INCOMPATIBLE: post-update no_shadow or nomask conflict.
           SWAP_FAILED: required object/program could not be unswapped.
           COMPILE_FAILED, COMPILE_CALLBACK_FAILED, COMPILE_RESOURCE_FAILED:
@@ -189,7 +213,8 @@ DESCRIPTION
         Compiler evidence is bounded to 128 rows and 65536 text bytes, sharing
         request storage. Each generation/role has at most 128 schema blockers
         plus one overflow row. Runtime instances have no 128-row cap: checked
-        count/reservation/fill passes use the shared byte/work budgets.
+        count/reservation/fill passes use the request's shared byte/work/slot
+        budgets; one cascade shares those budgets across discovery and steps.
         See update_blueprint() and blueprint_updates(C) for all limits.
 
         Each read returns independent nested arrays and mappings, preserving

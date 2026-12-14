@@ -585,6 +585,7 @@ with_blueprint_update_scan_objects=1000000
 with_blueprint_update_variable_slots=1000000
 with_blueprint_update_bytes=67108864
 with_blueprint_update_literal_depth=64
+with_blueprint_update_cascade_programs=64
 enable_blueprint_update=no
 
 # --- Standard Debugging ---

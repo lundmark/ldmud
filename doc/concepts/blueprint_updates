@@ -98,6 +98,41 @@ SOURCE AND SELECTION
         objects are ignored and retain their old programs. Empty options and
         loaded_parents zero retain captured-parent behavior.
 
+        A path-source request may instead pass (["cascade":1]) with targets
+        0. Cascade implies loaded_parents. At admission the driver walks the
+        loaded ordinary object list once and discovers every family whose
+        loaded or inherited programs, from any generation, directly inherit
+        the canonical root family name or another discovered family name. It
+        asks the master once with
+        privilege_violation("update_blueprint_cascade", caller, root,
+        programs), where root and the sorted programs array contain canonical
+        load names. The complete family set remains reserved until the request
+        ends.
+
+        At execution the driver rediscovers the set before changing anything;
+        a different set fails with CASCADE_CHANGED. It then runs the ordinary
+        loaded-parent single-family path for the root and dependents in
+        parents-first order, breaking equal-distance ties by name. Every step
+        commits before its children compile against the newly installed
+        parent. After compilation, a candidate which inherits a cascade family
+        whose step has not run fails with CASCADE_ORDER_CHANGED before it is
+        installed. The first failed step stops the cascade. Earlier commits
+        stay installed and later steps are not run; this is not a multi-family
+        atomic transaction. All work occurs in the same backend tick. Discovery
+        and every step share one request-byte allowance, one schema/runtime/
+        identity work allowance, and one variable-slot allowance for the whole
+        cascade. Discovery also obeys the object/program scan limit, including
+        dependent-object classification; its temporary storage is charged
+        until the scan is released.
+
+        Admission refuses a cascade over its configured family cap, an
+        inherited intermediate without a loaded blueprint, an unsupported
+        dependent object, pending replace_program() work, or an already
+        reserved family. Swapped program and variable information needed for
+        discovery is restored or the request fails with SWAP_FAILED.
+        Lightweight objects are not part of discovery and retain their old
+        programs.
+
         An object source uses that loaded blueprint's exact current program
         as its candidate. It does not compile another program or implicitly
         update the blueprint. This mode can migrate clones from older
@@ -127,7 +162,8 @@ REQUEST LIFETIME AND AUTHORITY
         There is no public prepare, queue, commit, cancel, or discard operation.
         Invalid admission raises before an ID exists. The driver calls
         privilege_violation("update_blueprint", caller, source, targets) and
-        revalidates identities and limits after that hook. The requesting
+        revalidates identities and limits after that hook. Cascade uses the
+        single cascade-specific approval described above instead. The requesting
         object owns the ID; only it or the master may read the driver report.
         A wizard who initiated a mudlib command is not automatically that owner.
 
@@ -157,7 +193,8 @@ DIAGNOSTICS
         top-level fields. Nested arrays/mappings are fresh independent copies;
         mutating a result cannot change another result or the driver's cache.
         Terminal evidence contains only copied native data, never object,
-        program, closure, or Python references.
+        program, closure, or Python references. Cascade reports alone add a
+        fourteenth field, steps, containing the ordered per-family outcomes.
 
         The first error preserves the primary failure. Later rows include
         compiler evidence, shared generation/schema blockers, and per-instance
@@ -187,17 +224,21 @@ LIMITS
           --with-blueprint-update-variable-slots=1000000
           --with-blueprint-update-bytes=67108864
           --with-blueprint-update-literal-depth=64
+          --with-blueprint-update-cascade-programs=64
 
         A canonical family may have only one in-flight request, even with
         disjoint explicit selections. Target limits count unique clones;
         raw array input and all-mode traversal have a separate scan bound.
-        Variable limits include new staging and old retirement slots. The
-        byte allowance covers retained preparation, report data, checked
-        diagnostic scratch, and conservative bookkeeping; it is per request,
-        not a global reservation. Temporary compilation and LPC values also
-        obey ordinary driver limits.
+        Variable limits include new staging and old retirement slots. They are
+        per single-family request or per whole cascade. The byte allowance
+        covers retained preparation, report data, checked
+        diagnostic scratch, and conservative bookkeeping; it is per
+        single-family request or per whole cascade, not a global reservation.
+        Temporary compilation and LPC values also obey ordinary driver limits.
 
-        The shared schema/runtime/identity budget is 1000000 work steps.
+        The schema/runtime/identity budget is 1000000 work steps per
+        single-family request or per whole cascade. Cascade admission and
+        execution discovery consume that same work allowance as its steps.
         Schema inheritance traversal has depth bound 64 and occurrence-path
         storage of 2048 bytes. Named identity has a 4096-byte internal
         representability bound; its private encoding is not a public field.

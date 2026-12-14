@@ -402,6 +402,7 @@
 #define BLUEPRINT_UPDATE_MAX_VARIABLE_SLOTS @val_blueprint_update_variable_slots@
 #define BLUEPRINT_UPDATE_MAX_BYTES @val_blueprint_update_bytes@
 #define BLUEPRINT_UPDATE_MAX_LITERAL_DEPTH @val_blueprint_update_literal_depth@
+#define BLUEPRINT_UPDATE_MAX_CASCADE_PROGRAMS @val_blueprint_update_cascade_programs@
 
 /* Define this if you want Python support (assuming that your host
  * actually offers this).

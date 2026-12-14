@@ -7,17 +7,22 @@
 #include "/sys/object_info.h"
 
 #ifdef __BLUEPRINT_UPDATE__
-int checks, phase, request, empty_request, loaded_request, scheduled_version;
+int checks, phase, request, empty_request, loaded_request, cascade_zero_request;
+int scheduled_version;
 int legacy_parent_pending, legacy_binding_followup;
-int privilege_calls;
+int privilege_calls, cascade_privilege_calls;
+int deny_cascade, change_during_approval, mutate_cascade_programs;
 object source, target, parent, submitter;
+object base_clone, middle_clone, leaf_blueprint, light_blueprint;
 lwobject lightweight;
 object *objects = ({});
 closure held, inherited_held;
 mixed privilege_who, privilege_source, privilege_targets;
+mixed cascade_privilege_who, cascade_privilege_root, cascade_privilege_programs;
 string *files = ({});
 
 void cleanup();
+void remember(object ob);
 
 int privilege_violation(string operation, mixed who, mixed arg, mixed arg2)
 {
@@ -27,6 +32,25 @@ int privilege_violation(string operation, mixed who, mixed arg, mixed arg2)
         privilege_who = who;
         privilege_source = arg;
         privilege_targets = arg2;
+    }
+    else if (operation == "update_blueprint_cascade")
+    {
+        cascade_privilege_calls++;
+        cascade_privilege_who = who;
+        cascade_privilege_root = arg;
+        cascade_privilege_programs = arg2 + ({});
+        if (mutate_cascade_programs)
+        {
+            mutate_cascade_programs = 0;
+            arg2[0] = 0;
+        }
+        if (change_during_approval)
+        {
+            change_during_approval = 0;
+            remember(load_object("cascade_changed_late"));
+        }
+        if (deny_cascade)
+            return 0;
     }
     return 1;
 }
@@ -62,6 +86,15 @@ string outcome(mapping report)
            ? report["errors"][0]["code"] : report["status"];
 }
 
+string variable_declarations(string prefix, int count)
+{
+    string result = "";
+
+    for (int i = 0; i < count; i++)
+        result += sprintf("private int %s%d=%d;\n", prefix, i, i);
+    return result;
+}
+
 int has_blocker(mapping report, string code)
 {
     foreach (mapping change : report["variable_changes"])
@@ -95,6 +128,21 @@ void submit_replacement()
     submit("cascade_replacement_root", ([ "loaded_parents": 1 ]));
 }
 
+void submit_completed_replacement()
+{
+    mixed error;
+
+    require(object_info(source, OI_REPLACED),
+            "replace_program completes before cascade admission");
+    error = catch(submitter.submit("cascade_completed_base",
+                                   ([ "cascade": 1 ])); publish);
+    require(stringp(error) && strstr(error, "unsupported object") >= 0,
+            sprintf("cascade identifies a completed replaced dependent: %O",
+                    error));
+    phase++;
+    next_case();
+}
+
 void inspect()
 {
     mixed failure = catch(funcall(function void()
@@ -112,6 +160,9 @@ void inspect()
             require(report["status"] == "completed" && sizeof(report) == 13,
                     sprintf("loaded options preserve the legacy report shape: %O",
                             report));
+            report = update_blueprint_result(cascade_zero_request);
+            require(report["status"] == "completed" && sizeof(report) == 13,
+                    sprintf("cascade zero preserves the legacy report: %O", report));
         }
         else if (phase == 1)
             require(report["status"] == "completed",
@@ -290,10 +341,186 @@ void inspect()
             require(report["status"] == "completed" && target.child_version() == 2,
                     sprintf("loaded replaced blueprint supplies its current program: %O",
                             report));
-            msg("BLUEPRINT_CASCADE_LOADED_PARENTS: %d checks passed.\n", checks);
-            cleanup();
-            shutdown(0);
-            return;
+        }
+        else if (phase == 17)
+        {
+            mapping *steps = report["steps"];
+
+            require(report["status"] == "completed" && sizeof(report) == 14,
+                    sprintf("direct cascade completes with steps: %O", report));
+            require(sizeof(steps) == 2
+                    && steps[0]["origin"] == "/cascade_direct_base"
+                    && steps[1]["origin"] == "/cascade_direct_child"
+                    && steps[0]["status"] == "completed"
+                    && steps[1]["status"] == "completed"
+                    && sizeof(steps[0]["result"]) == 13
+                    && sizeof(steps[1]["result"]) == 13,
+                    sprintf("direct cascade reports parents-first step results: %O",
+                            steps));
+            require(parent.version() == 2 && parent.value() == 171
+                    && target.version() == 2 && target.value() == 172
+                    && target.parent_value() == 171,
+                    "direct cascade updates both families and preserves their state");
+            require(cascade_privilege_calls == 1
+                    && cascade_privilege_who == submitter
+                    && cascade_privilege_root == "/cascade_direct_base"
+                    && deep_eq(cascade_privilege_programs,
+                               ({ "/cascade_direct_base",
+                                  "/cascade_direct_child" })),
+                    sprintf("cascade approval receives caller, root and sorted programs: %O %O %O %O",
+                            cascade_privilege_calls, cascade_privilege_who,
+                            cascade_privilege_root, cascade_privilege_programs));
+        }
+        else if (phase == 18)
+        {
+            mapping *steps = report["steps"];
+
+            require(report["status"] == "completed" && sizeof(steps) == 4
+                    && deep_eq(map(steps, (: $1["origin"] :)),
+                       ({ "/cascade_multi_base", "/cascade_multi_light",
+                          "/cascade_multi_middle",
+                          "/cascade_multi_leaf" }))
+                    && sizeof(filter(steps,
+                        (: $1["status"] != "completed" :))) == 0,
+                    sprintf("multilevel cascade is parents first: %O %O %O",
+                            map(steps, (: $1["origin"] :)),
+                            map(steps, (: $1["status"] :)),
+                            map(steps, (: $1["result"]
+                                          ? outcome($1["result"]) : "no_result" :))));
+            require(parent.version() == 2 && parent.base_value() == 181
+                    && base_clone.version() == 2 && base_clone.base_value() == 182
+                    && source.version() == 2 && source.base_value() == 183
+                    && source.middle_value() == 184
+                    && middle_clone.version() == 2
+                    && middle_clone.base_value() == 185
+                    && middle_clone.middle_value() == 186
+                    && leaf_blueprint.version() == 2
+                    && leaf_blueprint.base_value() == 187
+                    && leaf_blueprint.middle_value() == 188
+                    && leaf_blueprint.leaf_value() == 189
+                    && target.version() == 2 && target.base_value() == 190
+                    && target.middle_value() == 191
+                    && target.leaf_value() == 192
+                    && target.compiled_middle_version() == 2
+                    && lightweight.version() == 1,
+                    "multilevel cascade preserves variables in every family");
+        }
+        else if (phase == 19)
+        {
+            mapping *steps = report["steps"];
+
+            require(deep_eq(map(steps, (: $1["origin"] :)),
+                            ({ "/cascade_stop_base", "/cascade_stop_middle",
+                               "/cascade_stop_bad", "/cascade_stop_later" }))
+                    && deep_eq(map(steps, (: $1["status"] :)),
+                               ({ "completed", "completed", "failed",
+                                  "not_run" }))
+                    && !steps[3]["result"],
+                    sprintf("cascade stops at the first failure: %O", steps));
+            require(parent.version() == 2 && source.version() == 2
+                    && leaf_blueprint.version() == 1 && target.version() == 1,
+                    "committed steps stay committed and later steps do not run");
+        }
+        else if (phase == 20)
+            require(report["status"] == "completed",
+                    sprintf("reserved cascade completes: %O", report));
+        else if (phase == 21)
+        {
+            require(outcome(report) == "CASCADE_CHANGED"
+                    && parent.version() == 1 && source.version() == 1,
+                    sprintf("execution refuses a changed approved set before updates: %O",
+                            report));
+        }
+        else if (phase == 22)
+        {
+            require(outcome(report) == "SOURCE_INVALIDATED",
+                    sprintf("execution detects an invalidated root source first: %O",
+                            report));
+            garbage_collection();
+            require(outcome(update_blueprint_result(request))
+                    == "SOURCE_INVALIDATED",
+                    "failed cascade report survives garbage collection");
+        }
+        else if (phase == 24)
+            require(report["status"] == "completed" && source.version() == 2
+                    && target.bridge_version() == 1,
+                    sprintf("bridge reload leaves its old dependent unchanged: %O",
+                            report));
+        else if (phase == 25)
+        {
+            mapping *steps = report["steps"];
+
+            require(report["status"] == "completed"
+                    && deep_eq(map(steps, (: $1["origin"] :)),
+                               ({ "/cascade_name_base",
+                                  "/cascade_name_bridge",
+                                  "/cascade_name_leaf" }))
+                    && target.version() == 2 && target.bridge_version() == 2,
+                    sprintf("cascade closes dependencies by canonical family name: %O",
+                            steps));
+        }
+        else if (phase == 26)
+            require(report["status"] == "completed" && source.version() == 2,
+                    sprintf("hidden-intermediate parent reload completes: %O",
+                            report));
+        else if (phase == 28)
+            require(report["status"] == "completed" && parent.version() == 2,
+                    sprintf("cycle root reload completes: %O", report));
+        else if (phase == 29)
+        {
+            mapping *steps = report["steps"];
+
+            require(outcome(report) == "CASCADE_ORDER_CHANGED"
+                    && deep_eq(map(steps, (: $1["origin"] :)),
+                               ({ "/cascade_cycle_root",
+                                  "/cascade_cycle_parent" }))
+                    && deep_eq(map(steps, (: $1["status"] :)),
+                               ({ "failed", "not_run" }))
+                    && parent.version() == 2 && source.version() == 1,
+                    sprintf("cascade refuses a candidate inheriting a later cyclic family: %O",
+                            steps));
+        }
+        else if (phase == 30)
+        {
+            mapping *steps = report["steps"];
+
+            require(report["status"] == "completed"
+                    && deep_eq(map(steps, (: $1["origin"] :)),
+                               ({ "/cascade_order_base",
+                                  "/cascade_order_leaf",
+                                  "/cascade_order_middle" }))
+                    && deep_eq(map(steps, (: $1["status"] :)),
+                               ({ "completed", "failed", "not_run" }))
+                    && outcome(steps[1]["result"])
+                       == "CASCADE_ORDER_CHANGED"
+                    && !steps[2]["result"]
+                    && parent.version() == 2 && target.version() == 1
+                    && source.version() == 1,
+                    sprintf("cascade stops when a candidate adds a later family: %O",
+                            steps));
+        }
+        else if (phase == 31)
+            require(report["status"] == "completed"
+                    && source.version() == 2,
+                    sprintf("cascade discovery restores a swapped program: %O",
+                            report));
+        else if (phase == 32)
+        {
+#ifdef __BLUEPRINT_UPDATE_TESTING__
+            mapping *steps = report["steps"];
+
+            require(sizeof(steps) == 3
+                    && steps[0]["status"] == "completed"
+                    && steps[1]["status"] == "failed"
+                    && steps[2]["status"] == "not_run"
+                    && outcome(steps[1]["result"])
+                       == "SCHEMA_INCOMPATIBLE"
+                    && has_blocker(steps[1]["result"], "SCHEMA_WORK_LIMIT"),
+                    sprintf("cascade steps share one work allowance: %O %O",
+                            map(steps, (: $1["status"] :)),
+                            map(steps, (: $1["result"]
+                                          ? outcome($1["result"]) : 0 :))));
+#endif
         }
         phase++;
         next_case();
@@ -543,12 +770,435 @@ void next_case()
         parent.replace_now();
         call_out(#'submit_replacement, __ALARM_TIME__ + 1);
     }
+    else if (phase == 17)
+    {
+        write_source("cascade_direct_base",
+            "private int state=1; void set(int n){state=n;}"
+            "int value(){return state;} int version(){return 1;}\n");
+        write_source("cascade_direct_child",
+            "inherit \"cascade_direct_base\"; private int child=2;"
+            "void set_child(int n){child=n;} int value(){return child;}"
+            "int parent_value(){return cascade_direct_base::value();}"
+            "int version(){return 1;}\n");
+        parent = load_object("cascade_direct_base"); remember(parent);
+        source = load_object("cascade_direct_child"); remember(source);
+        target = clone_object(source); remember(target);
+        parent.set(171); target.set(171); target.set_child(172);
+        write_source("cascade_direct_base",
+            "private int added=7; private int state=1;"
+            "void set(int n){state=n;} int value(){return state;}"
+            "int version(){return 2;}\n");
+        write_source("cascade_direct_child",
+            "inherit \"cascade_direct_base\"; private int added=8;"
+            "private int child=2; void set_child(int n){child=n;}"
+            "int value(){return child;}"
+            "int parent_value(){return cascade_direct_base::value();}"
+            "int version(){return 2;}\n");
+        cascade_privilege_calls = 0;
+        mutate_cascade_programs = 1;
+        request = submitter.submit("cascade_direct_base", ([ "cascade": 1 ]));
+        mapping pending = update_blueprint_result(request);
+        require(pending["status"] == "pending"
+                && deep_eq(map(pending["steps"], (: $1["status"] :)),
+                           ({ "pending", "pending" })),
+                sprintf("direct cascade steps are initially pending: %O",
+                        pending["steps"]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 18)
+    {
+        write_source("cascade_multi_base",
+            "private int base=1; void set_base(int n){base=n;}"
+            "int base_value(){return base;} int version(){return 1;}\n");
+        write_source("cascade_multi_middle",
+            "inherit \"cascade_multi_base\"; private int middle=2;"
+            "void set_middle(int n){middle=n;}"
+            "int middle_value(){return middle;} int version(){return 1;}\n");
+        write_source("cascade_multi_light",
+            "#pragma strong_types,save_types,lightweight\n"
+            "inherit \"cascade_multi_base\"; int version(){return 1;}\n");
+        write_source("cascade_multi_leaf",
+            "inherit \"cascade_multi_base\"; inherit \"cascade_multi_middle\";"
+            "private int leaf=3;"
+            "void set_leaf(int n){leaf=n;}"
+            "int leaf_value(){return leaf;} int version(){return 1;}"
+            "int compiled_middle_version()"
+            "{return cascade_multi_middle::version();}\n");
+        parent = load_object("cascade_multi_base"); remember(parent);
+        base_clone = clone_object(parent); remember(base_clone);
+        source = load_object("cascade_multi_middle"); remember(source);
+        middle_clone = clone_object(source); remember(middle_clone);
+        light_blueprint = load_object("cascade_multi_light");
+        remember(light_blueprint);
+        lightweight = new_lwobject("/cascade_multi_light");
+        leaf_blueprint = load_object("cascade_multi_leaf"); remember(leaf_blueprint);
+        target = clone_object(leaf_blueprint); remember(target);
+        parent.set_base(181); base_clone.set_base(182);
+        source.set_base(183); source.set_middle(184);
+        middle_clone.set_base(185); middle_clone.set_middle(186);
+        leaf_blueprint.set_base(187); leaf_blueprint.set_middle(188);
+        leaf_blueprint.set_leaf(189); target.set_base(190);
+        target.set_middle(191); target.set_leaf(192);
+        write_source("cascade_multi_base",
+            "private int added=7; private int base=1;"
+            "void set_base(int n){base=n;} int base_value(){return base;}"
+            "int version(){return 2;}\n");
+        write_source("cascade_multi_middle",
+            "inherit \"cascade_multi_base\"; private int added=8;"
+            "private int middle=2; void set_middle(int n){middle=n;}"
+            "int middle_value(){return middle;} int version(){return 2;}\n");
+        write_source("cascade_multi_light",
+            "#pragma strong_types,save_types,lightweight\n"
+            "inherit \"cascade_multi_base\"; int version(){return 2;}\n");
+        write_source("cascade_multi_leaf",
+            "inherit \"cascade_multi_base\"; inherit \"cascade_multi_middle\";"
+            "private int added=9;"
+            "private int leaf=3; void set_leaf(int n){leaf=n;}"
+            "int leaf_value(){return leaf;} int version(){return 2;}"
+            "int compiled_middle_version()"
+            "{return cascade_multi_middle::version();}\n");
+#if __EFUN_DEFINED__(swap)
+        swap(middle_clone, 2);
+        require(object_info(middle_clone, OI_VAR_SWAPPED),
+                "dependent clone variables are swapped before cascade admission");
+#endif
+        request = submitter.submit("cascade_multi_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 19)
+    {
+        write_source("cascade_stop_base", "int version(){return 1;}\n");
+        write_source("cascade_stop_middle",
+            "inherit \"cascade_stop_base\"; int version(){return 1;}\n");
+        write_source("cascade_stop_bad",
+            "inherit \"cascade_stop_middle\"; int version(){return 1;}\n");
+        write_source("cascade_stop_later",
+            "inherit \"cascade_stop_middle\"; int version(){return 1;}\n");
+        parent = load_object("cascade_stop_base"); remember(parent);
+        source = load_object("cascade_stop_middle"); remember(source);
+        leaf_blueprint = load_object("cascade_stop_bad"); remember(leaf_blueprint);
+        target = load_object("cascade_stop_later"); remember(target);
+        write_source("cascade_stop_base", "int version(){return 2;}\n");
+        write_source("cascade_stop_middle",
+            "inherit \"cascade_stop_base\"; int version(){return 2;}\n");
+        write_source("cascade_stop_bad",
+            "inherit \"cascade_stop_middle\"; int version( { return 2; }\n");
+        write_source("cascade_stop_later",
+            "inherit \"cascade_stop_middle\"; int version(){return 2;}\n");
+        request = submitter.submit("cascade_stop_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 20)
+    {
+        write_source("cascade_missing_base", "int version(){return 1;}\n");
+        write_source("cascade_missing_middle",
+            "inherit \"cascade_missing_base\";\n");
+        write_source("cascade_missing_leaf",
+            "inherit \"cascade_missing_middle\";\n");
+        parent = load_object("cascade_missing_base"); remember(parent);
+        target = load_object("cascade_missing_leaf"); remember(target);
+        source = find_object("cascade_missing_middle");
+        require(!!source, "leaf compilation loads the intermediate blueprint");
+        destruct(source); source = 0;
+        require(!find_object("cascade_missing_middle"),
+                "intermediate program has no loaded blueprint");
+        mixed error = catch(submitter.submit("cascade_missing_base",
+                                             ([ "cascade": 1 ])); publish);
+        require(stringp(error)
+                && strstr(error, "cascade dependent has no loaded blueprint") >= 0,
+                sprintf("cascade identifies an inherited-only intermediate: %O",
+                        error));
+
+        write_source("cascade_pending_base", "int version(){return 1;}\n");
+        write_source("cascade_pending_child",
+            "inherit \"cascade_pending_base\";"
+            "void replace_now(){replace_program(\"cascade_pending_base\");}\n");
+        parent = load_object("cascade_pending_base"); remember(parent);
+        source = load_object("cascade_pending_child"); remember(source);
+        source.replace_now();
+        error = catch(submitter.submit("cascade_pending_base",
+                                       ([ "cascade": 1 ])); publish);
+        require(stringp(error) && strstr(error, "pending replace_program") >= 0,
+                sprintf("cascade identifies a pending replaced dependent: %O",
+                        error));
+
+        write_source("cascade_legacy_reserved_base",
+            "int version(){return 1;}\n");
+        write_source("cascade_legacy_reserved_child",
+            "inherit \"cascade_legacy_reserved_base\";"
+            "int version(){return 1;}\n");
+        parent = load_object("cascade_legacy_reserved_base"); remember(parent);
+        source = load_object("cascade_legacy_reserved_child"); remember(source);
+        write_source("cascade_legacy_reserved_child",
+            "inherit \"cascade_legacy_reserved_base\";"
+            "int version(){return 2;}\n");
+        int legacy_request = update_blueprint("cascade_legacy_reserved_child");
+        require(update_blueprint_result(legacy_request)["status"] == "pending",
+                "legacy request reserves its family");
+        int cascade_calls = cascade_privilege_calls;
+        error = catch(submitter.submit("cascade_legacy_reserved_base",
+                                       ([ "cascade": 1 ])); publish);
+        require(stringp(error)
+                && strstr(error, "family already has a pending request") >= 0
+                && cascade_privilege_calls == cascade_calls,
+                sprintf("legacy request blocks cascade before approval: %O %O %O",
+                        error, cascade_privilege_calls, cascade_calls));
+
+        write_source("cascade_reserved_base", "int version(){return 1;}\n");
+        write_source("cascade_reserved_child",
+            "inherit \"cascade_reserved_base\"; int version(){return 1;}\n");
+        parent = load_object("cascade_reserved_base"); remember(parent);
+        source = load_object("cascade_reserved_child"); remember(source);
+        write_source("cascade_reserved_base", "int version(){return 2;}\n");
+        request = submitter.submit("cascade_reserved_base", ([ "cascade": 1 ]));
+        error = catch(update_blueprint("cascade_reserved_child"); publish);
+        require(stringp(error)
+                && strstr(error, "family already has a pending request") >= 0,
+                sprintf("cascade reserves every dependent family: %O", error));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 21)
+    {
+        write_source("cascade_denied", "int version(){return 1;}\n");
+        remember(load_object("cascade_denied"));
+        privilege_calls = cascade_privilege_calls = 0;
+        deny_cascade = 1;
+        mixed error = catch(submitter.submit("cascade_denied",
+                                             ([ "cascade": 1 ])); publish);
+        require(stringp(error) && strstr(error, "privilege denied") >= 0
+                && cascade_privilege_calls == 1 && privilege_calls == 0,
+                sprintf("cascade approval denial is specific and singular: %O %O %O",
+                        error, cascade_privilege_calls, privilege_calls));
+        deny_cascade = 0;
+
+        write_source("cascade_changed_base", "int version(){return 1;}\n");
+        write_source("cascade_changed_child",
+            "inherit \"cascade_changed_base\"; int version(){return 1;}\n");
+        write_source("cascade_changed_late",
+            "inherit \"cascade_changed_base\"; int version(){return 1;}\n");
+        parent = load_object("cascade_changed_base"); remember(parent);
+        source = load_object("cascade_changed_child"); remember(source);
+        write_source("cascade_changed_base", "int version(){return 2;}\n");
+        write_source("cascade_changed_child",
+            "inherit \"cascade_changed_base\"; int version(){return 2;}\n");
+        change_during_approval = 1;
+        request = submitter.submit("cascade_changed_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 22)
+    {
+        write_source("cascade_gc_base", "int version(){return 1;}\n");
+        write_source("cascade_gc_middle",
+            "inherit \"cascade_gc_base\"; int version(){return 1;}\n");
+        write_source("cascade_gc_leaf",
+            "inherit \"cascade_gc_middle\"; int version(){return 1;}\n");
+        parent = load_object("cascade_gc_base"); remember(parent);
+        source = load_object("cascade_gc_middle"); remember(source);
+        target = load_object("cascade_gc_leaf"); remember(target);
+        request = submitter.submit("cascade_gc_base", ([ "cascade": 1 ]));
+        destruct(parent); parent = 0;
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 23)
+    {
+        write_source("cascade_completed_base", "int version(){return 1;}\n");
+        write_source("cascade_completed_child",
+            "inherit \"cascade_completed_base\";"
+            "void replace_now(){replace_program(\"cascade_completed_base\");}\n");
+        parent = load_object("cascade_completed_base"); remember(parent);
+        source = load_object("cascade_completed_child"); remember(source);
+        source.replace_now();
+        call_out(#'submit_completed_replacement, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 24)
+    {
+        write_source("cascade_name_base", "int version(){return 1;}\n");
+        write_source("cascade_name_bridge", "int version(){return 1;}\n");
+        write_source("cascade_name_leaf",
+            "inherit \"cascade_name_bridge\";"
+            "int version(){return 1;}"
+            "int bridge_version(){return cascade_name_bridge::version();}\n");
+        parent = load_object("cascade_name_base"); remember(parent);
+        source = load_object("cascade_name_bridge"); remember(source);
+        target = load_object("cascade_name_leaf"); remember(target);
+        write_source("cascade_name_bridge",
+            "inherit \"cascade_name_base\"; int version(){return 2;}\n");
+        submit("cascade_name_bridge", ([ "loaded_parents": 1 ]));
+    }
+    else if (phase == 25)
+    {
+        write_source("cascade_name_base", "int version(){return 2;}\n");
+        write_source("cascade_name_leaf",
+            "inherit \"cascade_name_bridge\";"
+            "int version(){return 2;}"
+            "int bridge_version(){return cascade_name_bridge::version();}\n");
+        request = submitter.submit("cascade_name_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 26)
+    {
+        write_source("cascade_hidden_base", "int version(){return 1;}\n");
+        write_source("cascade_hidden_middle", "int version(){return 1;}\n");
+        write_source("cascade_hidden_intermediate",
+            "inherit \"cascade_hidden_middle\"; int version(){return 1;}\n");
+        write_source("cascade_hidden_leaf",
+            "inherit \"cascade_hidden_intermediate\";"
+            "int version(){return 1;}\n");
+        parent = load_object("cascade_hidden_base"); remember(parent);
+        source = load_object("cascade_hidden_middle"); remember(source);
+        target = load_object("cascade_hidden_leaf"); remember(target);
+        object intermediate = find_object("cascade_hidden_intermediate");
+        require(!!intermediate,
+                "leaf compilation loads the hidden intermediate blueprint");
+        destruct(intermediate);
+        require(!find_object("cascade_hidden_intermediate"),
+                "hidden intermediate has no loaded blueprint");
+        write_source("cascade_hidden_middle",
+            "inherit \"cascade_hidden_base\"; int version(){return 2;}\n");
+        submit("cascade_hidden_middle", ([ "loaded_parents": 1 ]));
+    }
+    else if (phase == 27)
+    {
+        write_source("cascade_hidden_base", "int version(){return 2;}\n");
+        mixed error = catch(submitter.submit("cascade_hidden_base",
+                                             ([ "cascade": 1 ])); publish);
+        require(stringp(error)
+                && strstr(error, "cascade dependent has no loaded blueprint") >= 0,
+                sprintf("cascade finds a hidden inherited-only intermediate: %O",
+                        error));
+        phase++;
+        next_case();
+    }
+    else if (phase == 28)
+    {
+        write_source("cascade_cycle_root", "int version(){return 1;}\n");
+        write_source("cascade_cycle_parent",
+            "inherit \"cascade_cycle_root\"; int version(){return 1;}\n");
+        parent = load_object("cascade_cycle_root"); remember(parent);
+        source = load_object("cascade_cycle_parent"); remember(source);
+        write_source("cascade_cycle_root",
+            "inherit \"cascade_cycle_parent\"; int version(){return 2;}\n");
+        submit("cascade_cycle_root", ([ "loaded_parents": 1 ]));
+    }
+    else if (phase == 29)
+    {
+        write_source("cascade_cycle_root",
+            "inherit \"cascade_cycle_parent\"; int version(){return 3;}\n");
+        write_source("cascade_cycle_parent",
+            "inherit \"cascade_cycle_root\"; int version(){return 2;}\n");
+        request = submitter.submit("cascade_cycle_root", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 30)
+    {
+        write_source("cascade_order_base", "int version(){return 1;}\n");
+        write_source("cascade_order_middle",
+            "inherit \"cascade_order_base\"; int version(){return 1;}\n");
+        write_source("cascade_order_leaf",
+            "inherit \"cascade_order_base\"; int version(){return 1;}\n");
+        parent = load_object("cascade_order_base"); remember(parent);
+        source = load_object("cascade_order_middle"); remember(source);
+        target = load_object("cascade_order_leaf"); remember(target);
+        write_source("cascade_order_base", "int version(){return 2;}\n");
+        write_source("cascade_order_middle",
+            "inherit \"cascade_order_base\"; int version(){return 2;}\n");
+        write_source("cascade_order_leaf",
+            "inherit \"cascade_order_base\";"
+            "inherit \"cascade_order_middle\"; int version(){return 2;}\n");
+        request = submitter.submit("cascade_order_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 31)
+    {
+        write_source("cascade_swapped_base", "int version(){return 1;}\n");
+        write_source("cascade_swapped_child",
+            "inherit \"cascade_swapped_base\"; int version(){return 1;}\n");
+        parent = load_object("cascade_swapped_base"); remember(parent);
+        source = load_object("cascade_swapped_child"); remember(source);
+#if __EFUN_DEFINED__(swap)
+        swap(source, 3);
+        require(object_info(source, OI_PROG_SWAPPED),
+                "dependent blueprint program is swapped before cascade admission");
+#endif
+        write_source("cascade_swapped_base", "int version(){return 2;}\n");
+        write_source("cascade_swapped_child",
+            "inherit \"cascade_swapped_base\"; int version(){return 2;}\n");
+        request = submitter.submit("cascade_swapped_base", ([ "cascade": 1 ]));
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+    }
+    else if (phase == 32)
+    {
+#ifdef __BLUEPRINT_UPDATE_TESTING__
+        string root_variables = variable_declarations("root_state_", 32);
+        string middle_variables = variable_declarations("middle_state_", 32);
+        string leaf_variables = variable_declarations("leaf_state_", 32);
+
+        write_source("cascade_budget_base",
+            "#pragma strong_types,save_types,init_variables\n"
+            + root_variables + "int version(){return 1;}\n");
+        write_source("cascade_budget_middle",
+            "#pragma strong_types,save_types,init_variables\n"
+            "inherit \"cascade_budget_base\";\n"
+            + middle_variables + "int version(){return 1;}\n");
+        write_source("cascade_budget_leaf",
+            "#pragma strong_types,save_types,init_variables\n"
+            "inherit \"cascade_budget_middle\";\n"
+            + leaf_variables + "int version(){return 1;}\n");
+        parent = load_object("cascade_budget_base"); remember(parent);
+        source = load_object("cascade_budget_middle"); remember(source);
+        target = load_object("cascade_budget_leaf"); remember(target);
+        write_source("cascade_budget_base",
+            "#pragma strong_types,save_types,init_variables\n"
+            + root_variables + "int version(){return 2;}\n");
+        write_source("cascade_budget_middle",
+            "#pragma strong_types,save_types,init_variables\n"
+            "inherit \"cascade_budget_base\";\n"
+            + middle_variables + "int version(){return 2;}\n");
+        write_source("cascade_budget_leaf",
+            "#pragma strong_types,save_types,init_variables\n"
+            "inherit \"cascade_budget_middle\";\n"
+            + leaf_variables + "int version(){return 2;}\n");
+        /* This fixture exercises only work sharing. Byte sharing and scan
+         * credit-back remain code-level accounting guarded by no-live-scan
+         * invariants.
+         */
+        write_file("requests-limits", "10000 1000000 9000\n", 1);
+        request = submitter.submit("cascade_budget_base", ([ "cascade": 1 ]));
+        rm("requests-limits");
+        call_out(#'inspect, __ALARM_TIME__ + 1);
+#else
+        phase++;
+        next_case();
+#endif
+    }
+    else if (phase == 33)
+    {
+        write_source("cascade_cap_root", "int version(){return 1;}\n");
+        remember(load_object("cascade_cap_root"));
+        for (int i = 0; i < 64; i++)
+        {
+            string name = sprintf("cascade_cap_%02d", i);
+            write_source(name,
+                "inherit \"cascade_cap_root\"; int version(){return 1;}\n");
+            remember(load_object(name));
+        }
+        mixed error = catch(submitter.submit("cascade_cap_root",
+                                             ([ "cascade": 1 ])); publish);
+        require(stringp(error)
+                && strstr(error, "cascade program limit exceeded") >= 0,
+                sprintf("cascade identifies the configured program cap: %O",
+                        error));
+        msg("BLUEPRINT_CASCADE: %d checks passed.\n", checks);
+        cleanup();
+        shutdown(0);
+    }
 }
 
 void cleanup()
 {
     remove_call_out(#'inspect);
     remove_call_out(#'submit_replacement);
+    remove_call_out(#'submit_completed_replacement);
     foreach (object ob : objects)
         if (ob)
             destruct(ob);
@@ -562,10 +1212,13 @@ void cleanup()
     objects = ({});
     files = ({});
     lightweight = 0;
+    rm("requests-limits");
 }
 
 void run_test()
 {
+    mixed error;
+
     call_out(#'shutdown, 240 * __ALARM_TIME__, 1);
     write_source("cascade_options", "int value(){return 1;}\n");
     source = load_object("cascade_options"); remember(source);
@@ -585,6 +1238,23 @@ void run_test()
     require(!!catch(update_blueprint(source, 0,
                                     ([ "loaded_parents": 1 ]))),
             "options require a string source");
+    error = catch(update_blueprint("cascade_options", 0,
+                                   ([ "cascade": "yes" ])); publish);
+    require(stringp(error)
+            && strstr(error, "cascade option must be zero or one") >= 0,
+            sprintf("cascade requires an integer: %O", error));
+    error = catch(update_blueprint("cascade_options", 0,
+                                   ([ "cascade": 2 ])); publish);
+    require(stringp(error)
+            && strstr(error, "cascade option must be zero or one") >= 0,
+            sprintf("cascade accepts only zero or one: %O", error));
+    error = catch(update_blueprint("cascade_options", ({}),
+                                   ([ "cascade": 1 ])); publish);
+    require(stringp(error) && strstr(error, "cascade targets must be zero") >= 0,
+            sprintf("cascade requires targets zero: %O", error));
+    error = catch(update_blueprint(source, 0, ([ "cascade": 1 ])); publish);
+    require(stringp(error) && strstr(error, "options require a string source") >= 0,
+            sprintf("cascade requires a string source: %O", error));
     privilege_calls = 0;
     empty_request = submitter.submit("cascade_options", ([:0]));
     require(privilege_calls == 1 && privilege_who == submitter
@@ -601,6 +1271,16 @@ void run_test()
             && privilege_source == "cascade_loaded_options"
             && privilege_targets == 0,
             "loaded options preserve the four privilege arguments");
+    write_source("cascade_zero_cascade", "int value(){return 1;}\n");
+    remember(load_object("cascade_zero_cascade"));
+    privilege_calls = cascade_privilege_calls = 0;
+    cascade_zero_request = submitter.submit("cascade_zero_cascade",
+                                            ([ "cascade": 0 ]));
+    require(privilege_calls == 1 && cascade_privilege_calls == 0
+            && privilege_who == submitter
+            && privilege_source == "cascade_zero_cascade"
+            && privilege_targets == 0,
+            "cascade zero preserves legacy admission and privilege arguments");
     write_source("cascade_zero_options", "int value(){return 1;}\n");
     remember(load_object("cascade_zero_options"));
     privilege_calls = 0;

@@ -23,9 +23,9 @@ DESCRIPTION
         The source blueprint participates implicitly, even with targets ({}).
         The candidate remains private until the complete cohort is ready.
 
-        A third argument is accepted only with a string source. The only
-        option is "loaded_parents", whose value must be integer 0 or 1. With
-        value 1, every inherit in the private candidate resolves to the
+        A third argument is accepted only with a string source. The options
+        "loaded_parents" and "cascade" must each have integer value 0 or 1. With
+        loaded_parents 1, every inherit in the private candidate resolves to the
         program which that loaded blueprint currently runs, including a
         replaced, replacing, or virtual blueprint. If no such blueprint is
         loaded, the captured parent program is used; no file is loaded and
@@ -45,6 +45,45 @@ DESCRIPTION
         empty mapping or "loaded_parents":0 uses the legacy captured-parent
         behavior and report shape. Unknown keys, non-integer values, and values
         other than 0 or 1 raise at admission.
+
+        With "cascade":1, targets must be integer zero and loaded_parents is
+        implied. The string source is the root of a loaded-family dependency
+        closure. Admission discovers the root and every loaded ordinary family
+        which directly inherits the canonical root family name or another
+        discovered family name, including inherited intermediate programs.
+        The master is asked exactly once with
+
+          privilege_violation("update_blueprint_cascade", caller, root,
+                              programs)
+
+        where root is canonical and programs is the sorted canonical family
+        name array. The ordinary update_blueprint privilege call is not made.
+        Every name remains reserved until the cascade ends.
+
+        Execution rediscovers the approved set before the first update and
+        fails with CASCADE_CHANGED if it differs. It executes one ordinary
+        all-target loaded-parent family update at a time, root and parents
+        before dependents, with same-depth names sorted. Each successful step
+        is installed before the next candidate compiles. If a compiled
+        candidate inherits a cascade family whose step has not run, that step
+        fails with CASCADE_ORDER_CHANGED before installation. The first failure
+        stops execution: prior commits remain and later steps are reported as
+        not_run. The complete sequence runs in one backend tick.
+
+        Discovery and every family step draw from one allowance for the whole
+        cascade: 64 MiB of request storage, 1000000 schema/runtime/identity
+        work steps, and 1000000 processed variable slots by default. Temporary
+        discovery storage is charged while retained and credited when its scan
+        is released. A limit failure stops the cascade at the step which
+        exhausts the shared allowance.
+
+        Cascade admission refuses more than the configured number of program
+        families, an inherited-only intermediate without a loaded blueprint,
+        special/virtual/replaced dependent objects, pending replacement work,
+        and any family reserved by another request. Required swapped programs
+        and variables are restored for inspection or admission fails with
+        SWAP_FAILED. Lightweight objects are ignored and keep their old
+        programs.
 
         An object source must be the actual loaded ordinary blueprint. Its
         exact program is the candidate; this mode does not compile a file or
@@ -98,12 +137,14 @@ DESCRIPTION
         Configurable defaults are 64 pending/in-flight requests globally,
         8 per owner, 10000 selected clones, 1000000 examined objects/raw array
         entries, 1000000 processed variable slots, 64 MiB per request for
-        retained preparation/report storage, and literal nesting depth 64.
+        retained preparation/report storage, literal nesting depth 64, and 64
+        program families per cascade.
         Only one pending/in-flight request may reserve a canonical family,
         including disjoint explicit selections. Clone quotas apply after
         deduplication; raw input examination has its own bound. Schema work
         and storage are shared across generations and initializer decisions.
-        The byte allowance is per request, not a global byte reservation.
+        The byte and variable-slot allowances are per single-family request,
+        or per whole cascade, not global reservations.
         Temporary compilation and LPC values also obey normal driver limits.
 
         Configure options (all numeric bounds must be positive) are:
@@ -114,8 +155,11 @@ DESCRIPTION
           --with-blueprint-update-variable-slots=1000000
           --with-blueprint-update-bytes=67108864
           --with-blueprint-update-literal-depth=64
-        The shared schema/runtime/identity work allowance is 1000000 steps.
+          --with-blueprint-update-cascade-programs=64
+        The schema/runtime/identity work allowance is 1000000 steps per
+        single-family request or per whole cascade.
         Both staging and retirement slots count toward the variable allowance.
+        One cascade shares that allowance across all of its family steps.
         Runtime diagnostic scratch and copied evidence share the byte budget.
 
         This is one deferred driver-thread attempt, not worker-thread work.
