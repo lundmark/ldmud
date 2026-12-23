@@ -1,0 +1,140 @@
+SYNOPSIS
+        mapping lpc_profiler(string action)
+        mapping lpc_profiler(string action, mapping options)
+
+DESCRIPTION
+        Controls the driver-wide LPC sampling profiler. Profiling is off by
+        default. The master object must authorize calls from other objects
+        through
+
+          privilege_violation("lpc_profiler", caller, action, options)
+
+        where options is 0 when it was omitted. The master and simul-efun
+        objects are trusted automatically. Lightweight objects cannot call
+        this efun.
+
+        The following actions are available:
+
+          "start"
+            Start sampling and return the status mapping. Starting an active
+            profiler raises an error. The optional mapping accepts:
+
+              "mode"        "sample" (the default)
+              "reset"       nonzero to clear old data (the default)
+              "interval"    sampling interval in microseconds, from 100 to
+                            10000000 (default 10000)
+              "max_depth"   maximum frames per stack, from 1 to MAX_TRACE
+                            (default is the lesser of 64 and MAX_TRACE)
+              "max_stacks"  maximum distinct stacks, from 1 to 65536
+                            (default 4096)
+
+            Unknown keys and modes raise an error. With "reset":0, samples
+            are added to the existing sampling data.
+
+          "stop"
+            Stop sampling and return the complete report. Stopping an
+            inactive profiler is allowed.
+
+          "report"
+            Return the complete report without changing whether sampling is
+            active.
+
+          "reset"
+            Clear all samples and elapsed time, then return status. If the
+            profiler is active, elapsed time restarts immediately.
+
+          "status"
+            Return status without constructing function and stack arrays.
+
+        Actions other than "start" accept no options, except that an empty
+        mapping is allowed.
+
+        The interval measures process CPU time through ITIMER_PROF and runs
+        only during an evaluation. The operating system timer resolution may
+        be coarser than the requested interval, so the samples field counts
+        delivered signals and need not equal elapsed_us divided by interval.
+        elapsed_us is wall-clock time and includes idle time between
+        evaluations while the profiler is active. Long-execution detection
+        configured with DC_LONG_EXEC_TIME continues to operate while sampling.
+        While sampling, its wall-clock limit is checked at the next sample.
+
+        Status contains:
+
+          ([
+            "active":         int,
+            "mode":           "none" | "sample",
+            "elapsed_us":     int,
+            "interval":       int,
+            "max_depth":      int,
+            "max_stacks":     int,
+            "samples":        int,
+            "dropped_samples":int,
+          ])
+
+        A report contains those fields plus:
+
+          "functions": ({
+            ([
+              "program":      string,
+              "program_id":   int,
+              "function":     string,
+              "kind":         "lfun" | "coroutine" | "lambda" |
+                              "efun" | "sefun",
+              "self_samples": int,
+              "total_samples":int,
+            ]),
+            ...
+          })
+
+          "stacks": ({
+            ([
+              "samples": int,
+              "frames": ({
+                ([
+                  "program":    string,
+                  "program_id": int,
+                  "function":   string,
+                  "kind":       string,
+                ]),
+                ...
+              }),
+            ]),
+            ...
+          })
+
+        Frames are ordered caller to callee. If a stack exceeds max_depth,
+        the frames nearest the leaf are retained. self_samples counts samples
+        in which the function is the leaf. total_samples counts samples in
+        which the function occurs anywhere in the retained (possibly
+        truncated) stack; recursive occurrences are counted only once per
+        stack. Functions are sorted by descending self_samples, then
+        total_samples, then program and function. Stacks are sorted by
+        descending samples.
+
+        When max_stacks has been reached, samples with a new stack are added
+        to dropped_samples. Samples for existing stacks continue to be
+        recorded.
+
+        Program names and program_id values describe the exact sampled
+        program generation. Reloaded programs and programs changed by
+        replace_program() or update_blueprint() do not invalidate old report
+        data.
+
+        Efun frames have program "", program_id 0, and the efun name as
+        function. Lambda frames use function "<lambda>" and the bound
+        object's program. Lambda coroutines have kind "coroutine" and use
+        function "<lambda>". Simul-efun closure frames use function
+        "<simul_efun>". Suspended awaiting coroutines appear between the
+        resumed coroutine and its caller.
+
+EXAMPLES
+        mapping report;
+
+        lpc_profiler("start", ([ "interval": 1000 ]));
+        run_the_workload();
+        report = lpc_profiler("stop");
+        printf("%d samples in %d us\n",
+               report["samples"], report["elapsed_us"]);
+
+SEE ALSO
+        configure_driver(E), privilege_violation(M), rusage(E), trace(E)

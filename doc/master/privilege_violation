@@ -40,6 +40,8 @@ DESCRIPTION
                                  including the 'no bang' option.
         limited                : Execute <arg> with reduced/changed limits
                                  <arg2> (as return by query_limits()).
+        lpc_profiler           : Control LPC profiling using action <arg> and
+                                 options <arg2>.
         mysql                  : Object <who> attempted to execute mySQL efun
                                  <arg>.
         pgsql                  : Object <who> attempted to execute Postgres efun

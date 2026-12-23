@@ -87,9 +87,18 @@ run_single_test()
 
     if [ -d "${TESTNAME}" ]
     then
-	${DRIVER} ${DRIVER_DEFAULTS} "$@" -Mmaster -m"${TESTNAME}" ${PORT} \
-              --debug-file ".${TEST_LOGFILE}"  > "${TEST_OUTPUTFILE}" 2> "${TEST_ERRFILE}" \
-        || { echo "Test ${TESTNAME} FAILED."; echo "\t${TESTNAME}" >> ./log/fails; }
+	if ${DRIVER} ${DRIVER_DEFAULTS} "$@" -Mmaster -m"${TESTNAME}" ${PORT} \
+	              --debug-file ".${TEST_LOGFILE}"  > "${TEST_OUTPUTFILE}" 2> "${TEST_ERRFILE}"
+	then
+	    if [ -x "${TESTNAME}/postcheck.sh" ]
+	    then
+	        "${TESTNAME}/postcheck.sh" "${TEST_LOGFILE}" \
+	            || { echo "Test ${TESTNAME} postcheck FAILED."; echo "\t${TESTNAME}" >> ./log/fails; }
+	    fi
+	else
+	    echo "Test ${TESTNAME} FAILED."
+	    echo "\t${TESTNAME}" >> ./log/fails
+	fi
     else
         case ${TESTNAME} in
         *.c)

@@ -59,6 +59,7 @@
 #include "heartbeat.h"
 #include "interpret.h"
 #include "lex.h"
+#include "lpc_profiler.h"
 #include "main.h"
 #include "mapping.h"
 #include "mregex.h"
@@ -650,11 +651,14 @@ void install_signal_handlers()
     // Profiling signal handler for the detection of long executions.
     sa.sa_handler = handle_profiling_signal;
     if (sigaction(SIGPROF, &sa, NULL) == -1) {
+        lpc_profiler_signal_available = MY_FALSE;
         profiling_timevalue.tv_sec = 0;
         profiling_timevalue.tv_usec = 0;
         debug_message("%s Unable to install signal handler for SIGPROF - profiling "
             "not available\n", time_stamp());
     }
+    else
+        lpc_profiler_signal_available = MY_TRUE;
     // for SIGTERM and SIGINT the default handler should be restored upon signal
     // delivery, so that a repeated signal is handled immediately with the 
     // default action and not only in the next backend cycle.

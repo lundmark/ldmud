@@ -105,6 +105,7 @@
 #endif
 #include "lex.h"
 #include "lwobject.h"
+#include "lpc_profiler.h"
 #include "main.h"
 #include "mapping.h"
 #include "mempools.h"
@@ -2459,6 +2460,7 @@ garbage_collection(void)
     clear_compiler_refs();
     clear_simul_efun_refs();
     clear_interpreter_refs();
+    lpc_profiler_clear_refs();
 #ifdef USE_BLUEPRINT_UPDATE
     program_update_clear_refs();
 #endif
@@ -2688,6 +2690,7 @@ garbage_collection(void)
     note_otable_ref();
     count_comm_refs();
     count_interpreter_refs();
+    lpc_profiler_count_refs();
 #ifdef USE_BLUEPRINT_UPDATE
     program_update_count_refs();
 #endif
