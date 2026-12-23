@@ -337,9 +337,9 @@ comm.o : ../mudlib/sys/comm.h ../mudlib/sys/configuration.h \
 
 coroutine.o : backend.h bytecode.h bytecode_gen.h closure.h config.h \
     coroutine.h driver.h exec.h gcollect.h hash.h i-current_object.h \
-    iconv_opt.h interpret.h lwobject.h machine.h main.h mstrings.h object.h \
-    port.h sent.h simulate.h strfuns.h svalue.h swap.h typedefs.h types.h \
-    xalloc.h
+    iconv_opt.h interpret.h lpc_profiler.h lwobject.h machine.h main.h \
+    mstrings.h object.h port.h sent.h simulate.h strfuns.h svalue.h swap.h \
+    typedefs.h types.h xalloc.h
 
 dumpstat.o : array.h backend.h bytecode.h bytecode_gen.h closure.h config.h \
     coroutine.h driver.h dumpstat.h exec.h filestat.h hash.h iconv_opt.h \
@@ -416,12 +416,12 @@ lex.o : ../mudlib/sys/driver_hook.h array.h backend.h bytecode.h \
     ptrtable.h sent.h simul_efun.h simulate.h stdstrings.h strfuns.h \
     svalue.h typedefs.h types.h wiz_list.h xalloc.h
 
-lpc_profiler.o : array.h backend.h bytecode.h bytecode_gen.h config.h \
-    coroutine.h driver.h exec.h gcollect.h hash.h i-current_object.h \
+lpc_profiler.o : array.h backend.h bytecode.h bytecode_gen.h closure.h \
+    config.h coroutine.h driver.h exec.h gcollect.h hash.h i-current_object.h \
     iconv_opt.h instrs.h interpret.h lpc_profiler.c lpc_profiler.h lwobject.h \
     machine.h main.h mapping.h mstrings.h object.h pkg-python.h port.h \
     program_update.h sent.h simulate.h stdstrings.h strfuns.h svalue.h \
-    typedefs.h types.h xalloc.h
+    swap.h typedefs.h types.h xalloc.h
 
 lwobject.o : ../mudlib/sys/configuration.h ../mudlib/sys/driver_hook.h \
     ../mudlib/sys/lwobject_info.h backend.h bytecode.h bytecode_gen.h \

@@ -8738,11 +8738,17 @@ check_function_args(int fx, program_t *progp, bytecode_p funstart)
                     // We need the stack frames to continue execution.
                     // But now they are in the way of a good error message...
                     struct control_stack saved_csf[3];
+                    lpc_profiler_frame_state_t saved_profiler[3];
+                    Bool profiler_saved = lpc_profiler_functions_active;
                     assert(num_csf < 3);
 
                     push_control_stack(inter_sp, inter_pc, inter_fp, inter_context);
                     for (int j = 0; j <= num_csf; j++)
+                    {
+                        if (profiler_saved)
+                            lpc_profiler_save_frame(csp, saved_profiler + j);
                         saved_csf[j] = *(csp--);
+                    }
                     csp++;
 
                     // This one we saved, but also pull back into reality.
@@ -8754,7 +8760,12 @@ check_function_args(int fx, program_t *progp, bytecode_p funstart)
                            get_lpctype_name(arg_type));
 
                     for (int j = num_csf; j >= 0; j--)
+                    {
                         *(++csp) = saved_csf[j];
+                        if (profiler_saved)
+                            lpc_profiler_restore_frame(csp,
+                                                       saved_profiler + j);
+                    }
 
                     pop_control_stack();
                 }
@@ -9274,6 +9285,9 @@ pull_error_context (svalue_t *sp, svalue_t *msg)
     if (!ERROR_RECOVERY_CAUGHT(p->recovery_info.rt.type))
         fatal("Catch: runtime stack underflow");
 
+    if (lpc_profiler_functions_active && csp > p->save_csp)
+        lpc_profiler_unwind_frames(csp, p->save_csp, current_prog);
+
     /* If there was a call_other() or similar, previous_ob and current_object
      * must be restored. For this, find the control frame where the call
      * occurred and get the proper values from there.
@@ -9386,6 +9400,11 @@ push_control_stack ( svalue_t   *sp
     csp->ob = const0;
     csp->prev_ob = const0;
     csp->pretend_to_be = const0;
+    if (lpc_profiler_functions_active)
+    {
+        csp->funstart = NULL;
+        lpc_profiler_push_frame(csp, current_prog);
+    }
 } /* push_control_stack() */
 
 /*-------------------------------------------------------------------------*/
@@ -9402,6 +9421,9 @@ pop_control_stack (void)
     if (csp < CONTROL_STACK)
         fatal("Popped out of the control stack");
 #endif
+
+    if (lpc_profiler_functions_active)
+        lpc_profiler_pop_frame(csp, current_prog);
 
     if ( NULL != (current_prog = csp->prog) ) /* is 0 when we reach the bottom */
     {
@@ -9972,6 +9994,8 @@ reset_machine (Bool first)
     }
     else
     {
+        if (lpc_profiler_functions_active && csp >= CONTROL_STACK)
+            lpc_profiler_unwind_frames(csp, CONTROL_STACK-1, current_prog);
         inter_sp = _pop_n_elems(inter_sp - VALUE_STACK + 1, inter_sp);
         if (current_lambda.type == T_CLOSURE)
             free_closure(&current_lambda);
@@ -20623,6 +20647,7 @@ apply_prog (string_t *fun, program_t *progp, svalue_t ob, int num_arg, bool b_ig
                  */
                 previous_ob = csp->prev_ob;
                 current_object = csp->ob;
+                csp->funstart = NULL;
                 pop_control_stack();
                 return false;
             }

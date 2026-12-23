@@ -11,6 +11,7 @@
 #include "coroutine.h"
 #include "gcollect.h"
 #include "interpret.h"
+#include "lpc_profiler.h"
 #include "swap.h"
 #include "xalloc.h"
 
@@ -137,6 +138,8 @@ create_empty_coroutine (int num_variables)
 #endif
     result->num_variables = num_variables;
     result->num_values = 0;
+    result->profiler_generation = 0;
+    result->profiler_result = NULL;
 #ifdef DEBUG
     result->num_hidden_variables = 0;
 #endif
@@ -188,6 +191,9 @@ create_coroutine (svalue_t *closure)
     result->state = CS_SLEEPING;
     result->awaiter = NULL;
     result->awaitee = NULL;
+
+    if (lpc_profiler_functions_active)
+        lpc_profiler_suspend_coroutine(result);
 
     var = result->variables + result->num_variables;
     for (int i = 0; i < result->num_variables; i++)
@@ -306,6 +312,9 @@ suspend_coroutine (coroutine_t *cr, svalue_t *fp)
     cr->pc = inter_pc + 1 + 2*cr->num_variable_names;
     cr->state = CS_SLEEPING;
 
+    if (lpc_profiler_functions_active)
+        lpc_profiler_suspend_coroutine(cr);
+
     return true;
 } /* suspend_coroutine() */
 
@@ -420,6 +429,9 @@ resume_coroutine (coroutine_t *cr)
 
     cr->state = CS_RUNNING;
 
+    if (lpc_profiler_functions_active)
+        lpc_profiler_resume_coroutine(cr);
+
     return true;
 } /* resume_coroutine() */
 
@@ -455,6 +467,8 @@ finish_coroutine (coroutine_t *cr)
     coroutine_t *awaiter;
 
     assert(cr->state == CS_RUNNING);
+    if (lpc_profiler_functions_active)
+        lpc_profiler_finish_coroutine(cr);
     cr->state = CS_FINISHED;
 
     clear_coroutine(cr, false);
