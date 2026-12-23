@@ -190,7 +190,9 @@
 
 #include "my-alloca.h"
 #include <assert.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <setjmp.h>
@@ -221,6 +223,7 @@
 #include "instrs.h"
 #include "lex.h"
 #include "lwobject.h"
+#include "lpc_profiler.h"
 #include "mapping.h"
 #include "mstrings.h"
 #include "object.h"
@@ -758,7 +761,9 @@ struct timeval profiling_timevalue = {0, 0};
    * Default: 0ms (detection deactivated)
    */
 
-static Bool received_prof_signal = MY_FALSE;
+static volatile sig_atomic_t prof_signal_count = 0;
+static Bool evaluation_active = MY_FALSE;
+static Bool long_exec_dumped = MY_FALSE;
 
 p_int used_memory_at_eval_start = 0;
   /* used memory (in bytes) at the beginning of the current execution,
@@ -846,12 +851,75 @@ void assign_eval_cost(void) { assign_eval_cost_inl(); }
 /*-------------------------------------------------------------------------*/
 void
 handle_profiling_signal(int ignored)
-/* signal handler for the SIGPROF signal. Just sets a flag which is checked in
- * eval_instruction() at the end of each instruction.
+/* Signal handler for SIGPROF. Count signals for the evaluator safe point.
  */
 {
-    received_prof_signal = MY_TRUE;
+    if (prof_signal_count != SIG_ATOMIC_MAX)
+        prof_signal_count++;
 } // handle_prof()
+
+/*-------------------------------------------------------------------------*/
+mp_int
+elapsed_time_since (const struct timeval *start)
+/* Return wall-clock microseconds elapsed since <start>. */
+{
+    struct timeval now;
+    mp_int seconds;
+    long useconds;
+
+    if (!start->tv_sec || gettimeofday(&now, NULL))
+        return 0;
+    if (timercmp(&now, start, <))
+        return 0;
+    seconds = now.tv_sec - start->tv_sec;
+    useconds = now.tv_usec - start->tv_usec;
+    if (useconds < 0)
+    {
+        seconds--;
+        useconds += 1000000;
+    }
+    if (seconds > (MPINT_MAX - useconds) / 1000000)
+        return MPINT_MAX;
+    return seconds * 1000000 + useconds;
+} /* elapsed_time_since() */
+
+/*-------------------------------------------------------------------------*/
+void
+update_profiling_timer (void)
+/* Arm ITIMER_PROF for the current profiler and long-execution state. */
+{
+    struct itimerval timer = { {0, 0}, {0, 0} };
+    mp_int long_limit = profiling_timevalue.tv_sec * 1000000
+                        + profiling_timevalue.tv_usec;
+    mp_int remaining = 0;
+
+    if (!evaluation_active)
+        return;
+    if (long_limit && !long_exec_dumped)
+    {
+        mp_int elapsed = elapsed_time_since(&eval_begin);
+
+        remaining = elapsed < long_limit ? long_limit - elapsed : 1;
+    }
+    if (lpc_profiler_sampling_active)
+    {
+        mp_int interval = lpc_profiler_interval();
+        mp_int first = remaining && remaining < interval
+                       ? remaining : interval;
+
+        timer.it_interval.tv_sec = interval / 1000000;
+        timer.it_interval.tv_usec = interval % 1000000;
+        timer.it_value.tv_sec = first / 1000000;
+        timer.it_value.tv_usec = first % 1000000;
+    }
+    else
+    {
+        timer.it_value.tv_sec = remaining / 1000000;
+        timer.it_value.tv_usec = remaining % 1000000;
+    }
+    setitimer(ITIMER_PROF, &timer, NULL);
+    prof_signal_count = 0;
+} /* update_profiling_timer() */
 
 /*-------------------------------------------------------------------------*/
 void
@@ -861,14 +929,18 @@ mark_start_evaluation (void)
  */
 
 {
-    // .it_interval is always zero (no auto-repeat), .it_value will be set later
     static struct itimerval prof_time_val = { {0,0}, {0,0} };
 
     total_evalcost = 0;
     eval_number++;
 
-    // start the profiling timer if enabled
-    if (profiling_timevalue.tv_usec || profiling_timevalue.tv_sec)
+    prof_signal_count = 0;
+    long_exec_dumped = MY_FALSE;
+    evaluation_active = MY_TRUE;
+
+    // start the original one-shot profiling timer when sampling is inactive
+    if (!lpc_profiler_sampling_active
+     && (profiling_timevalue.tv_usec || profiling_timevalue.tv_sec))
     {
         prof_time_val.it_value = profiling_timevalue;
         setitimer(ITIMER_PROF, &prof_time_val, NULL);
@@ -878,6 +950,10 @@ mark_start_evaluation (void)
     {
         eval_begin.tv_sec = eval_begin.tv_usec = 0;
     }
+
+    // start the repeating sampling timer if enabled
+    if (lpc_profiler_sampling_active)
+        update_profiling_timer();
     
     used_memory_at_eval_start = xalloc_used();
 
@@ -897,8 +973,11 @@ mark_end_evaluation (void)
     static struct itimerval prof_time_val = { {0,0}, {0,0} };
 
     // disable the profiling timer
-    if (profiling_timevalue.tv_usec || profiling_timevalue.tv_sec)
+    if (lpc_profiler_sampling_active
+     || profiling_timevalue.tv_usec || profiling_timevalue.tv_sec)
         setitimer(ITIMER_PROF, &prof_time_val, NULL);
+    evaluation_active = MY_FALSE;
+    prof_signal_count = 0;
 
     if (total_evalcost == 0)
         return;
@@ -8659,11 +8738,17 @@ check_function_args(int fx, program_t *progp, bytecode_p funstart)
                     // We need the stack frames to continue execution.
                     // But now they are in the way of a good error message...
                     struct control_stack saved_csf[3];
+                    lpc_profiler_frame_state_t saved_profiler[3];
+                    Bool profiler_saved = lpc_profiler_functions_active;
                     assert(num_csf < 3);
 
                     push_control_stack(inter_sp, inter_pc, inter_fp, inter_context);
                     for (int j = 0; j <= num_csf; j++)
+                    {
+                        if (profiler_saved)
+                            lpc_profiler_save_frame(csp, saved_profiler + j);
                         saved_csf[j] = *(csp--);
+                    }
                     csp++;
 
                     // This one we saved, but also pull back into reality.
@@ -8675,7 +8760,12 @@ check_function_args(int fx, program_t *progp, bytecode_p funstart)
                            get_lpctype_name(arg_type));
 
                     for (int j = num_csf; j >= 0; j--)
+                    {
                         *(++csp) = saved_csf[j];
+                        if (profiler_saved)
+                            lpc_profiler_restore_frame(csp,
+                                                       saved_profiler + j);
+                    }
 
                     pop_control_stack();
                 }
@@ -9195,6 +9285,9 @@ pull_error_context (svalue_t *sp, svalue_t *msg)
     if (!ERROR_RECOVERY_CAUGHT(p->recovery_info.rt.type))
         fatal("Catch: runtime stack underflow");
 
+    if (lpc_profiler_functions_active && csp > p->save_csp)
+        lpc_profiler_unwind_frames(csp, p->save_csp, current_prog);
+
     /* If there was a call_other() or similar, previous_ob and current_object
      * must be restored. For this, find the control frame where the call
      * occurred and get the proper values from there.
@@ -9307,6 +9400,11 @@ push_control_stack ( svalue_t   *sp
     csp->ob = const0;
     csp->prev_ob = const0;
     csp->pretend_to_be = const0;
+    if (lpc_profiler_functions_active)
+    {
+        csp->funstart = NULL;
+        lpc_profiler_push_frame(csp, current_prog);
+    }
 } /* push_control_stack() */
 
 /*-------------------------------------------------------------------------*/
@@ -9323,6 +9421,9 @@ pop_control_stack (void)
     if (csp < CONTROL_STACK)
         fatal("Popped out of the control stack");
 #endif
+
+    if (lpc_profiler_functions_active)
+        lpc_profiler_pop_frame(csp, current_prog);
 
     if ( NULL != (current_prog = csp->prog) ) /* is 0 when we reach the bottom */
     {
@@ -9893,6 +9994,8 @@ reset_machine (Bool first)
     }
     else
     {
+        if (lpc_profiler_functions_active && csp >= CONTROL_STACK)
+            lpc_profiler_unwind_frames(csp, CONTROL_STACK-1, current_prog);
         inter_sp = _pop_n_elems(inter_sp - VALUE_STACK + 1, inter_sp);
         if (current_lambda.type == T_CLOSURE)
             free_closure(&current_lambda);
@@ -10617,21 +10720,22 @@ again:
         }
 
         code = LOAD_UINT8(pc);
+        instruction = code + EFUN0_OFFSET;
 #ifdef TRACE_CODE
-        previous_instruction[last] = code + EFUN0_OFFSET;
+        previous_instruction[last] = instruction;
 #endif
 #ifdef OPCPROF
-        opcount[code+EFUN0_OFFSET]++;
+        opcount[instruction]++;
 #endif
         inter_sp = sp;
         inter_pc = pc;
 
         if (current_object.type == T_LWOBJECT
-         && instrs[code + EFUN0_OFFSET].no_lightweight)
-            errorf("%s() from lightweight object.\n", instrs[code + EFUN0_OFFSET].name);
+         && instrs[instruction].no_lightweight)
+            errorf("%s() from lightweight object.\n", instrs[instruction].name);
 
         assign_eval_cost_inl();
-        sp = (*efun_table[code+EFUN0_OFFSET-TEFUN_OFFSET])(sp);
+        sp = (*efun_table[instruction-TEFUN_OFFSET])(sp);
 #ifdef CHECK_OBJECT_REF
         check_all_object_shadows();
 #endif /* CHECK_OBJECT_REF */
@@ -20324,20 +20428,48 @@ again:
     }
 #endif /* DEBUG */
 
-    // Did we receive a SIGPROF signal and should dump a trace into the debuglog?
-    if (received_prof_signal)
+    // Process pending sampling and long-execution profiling signals.
+    if (prof_signal_count)
     {
-        received_prof_signal = MY_FALSE;
-        char     *ts = time_stamp();
-        debug_message("%s Received profiling signal, evaluation time > %ld.%06lds\n",
-                      ts, (long)profiling_timevalue.tv_sec, (long)profiling_timevalue.tv_usec);
-        printf("%s Received profiling signal, evaluation time > %ld.%06lds\n",
-                      ts, (long)profiling_timevalue.tv_sec, (long)profiling_timevalue.tv_usec);
-        // dump stack trace and continue execution
+        sig_atomic_t count;
+        sigset_t set, oldset;
+
+        sigemptyset(&set);
+        sigaddset(&set, SIGPROF);
+        sigprocmask(SIG_BLOCK, &set, &oldset);
+        count = prof_signal_count;
+        prof_signal_count = 0;
+        sigprocmask(SIG_SETMASK, &oldset, NULL);
+
         inter_pc = pc;
-        dump_trace(MY_FALSE, NULL, NULL);
-        debug_message("%s ... execution continues.\n", ts);
-        printf("%s ... execution continues.\n", ts);
+        if (lpc_profiler_sampling_active)
+        {
+            p_int memory_before = xalloc_used();
+
+            lpc_profiler_record_sample(pc, instruction, count,
+                                       &CONTROL_STACK[0], csp, current_prog,
+                                       current_coroutine);
+            used_memory_at_eval_start += xalloc_used() - memory_before;
+        }
+        if ((profiling_timevalue.tv_usec || profiling_timevalue.tv_sec)
+         && !long_exec_dumped
+         && (!lpc_profiler_sampling_active
+          || elapsed_time_since(&eval_begin)
+                >= profiling_timevalue.tv_sec * 1000000
+                   + profiling_timevalue.tv_usec))
+        {
+            char *ts = time_stamp();
+
+            long_exec_dumped = MY_TRUE;
+            debug_message("%s Received profiling signal, evaluation time > %ld.%06lds\n",
+                          ts, (long)profiling_timevalue.tv_sec, (long)profiling_timevalue.tv_usec);
+            printf("%s Received profiling signal, evaluation time > %ld.%06lds\n",
+                   ts, (long)profiling_timevalue.tv_sec, (long)profiling_timevalue.tv_usec);
+            // dump stack trace and continue execution
+            dump_trace(MY_FALSE, NULL, NULL);
+            debug_message("%s ... execution continues.\n", ts);
+            printf("%s ... execution continues.\n", ts);
+        }
     }
     
     // Did we allocate too much memory in this execution/evaluation thread?
@@ -20515,6 +20647,7 @@ apply_prog (string_t *fun, program_t *progp, svalue_t ob, int num_arg, bool b_ig
                  */
                 previous_ob = csp->prev_ob;
                 current_object = csp->ob;
+                csp->funstart = NULL;
                 pop_control_stack();
                 return false;
             }

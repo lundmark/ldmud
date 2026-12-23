@@ -236,7 +236,7 @@ void inspect()
         }
         mapping report = update_blueprint_result(request);
         mixed *changes = report["variable_changes"];
-        int success = member(({0,1,2,3,6,7,8,11,12,13,17}), phase) >= 0;
+        int success = member(({0,1,2,3,6,7,8,9,10,11,12,13,17}), phase) >= 0;
         require(report["status"] == (success ? "completed" : "failed"), "strict request outcome");
         if (!success) require(!report["updated"] && !report["blueprint_updated"], "failure preserves every member");
         if (phase == 0)
@@ -321,24 +321,21 @@ void inspect()
                 require(blueprint_outcome(report) == "completed",
                         "a removed unsupported clone cannot remain an execution blocker");
             }
-            else if (phase == 7 || phase == 8)
+            else if (phase >= 7 && phase <= 10)
             {
-                require(hook_calls == 1 && report["matched"] == (phase == 7 ? 2 : 1),
+                require(hook_calls == 1 && report["matched"] == (phase & 1 ? 2 : 1),
                         "all discovery follows compiler hooks; explicit membership never widens");
                 require(blueprint_outcome(report) == "completed",
-                        "unselected unsupported survivor does not block explicit request");
+                        phase >= 9 ? "shadowed survivors remain supported in all and explicit requests"
+                                   : "surviving selections complete in all and explicit requests");
                 if (phase == 7)
                     require(saw_terminal, "heartbeat sees terminal request while compiler-hook submission waits next tick");
             }
-            else
-            {
-                require(blueprint_outcome(report) == "UNSUPPORTED_OBJECT",
-                        sprintf("unsupported surviving selection fails strictly: %d %O", phase, blueprint_outcome(report)));
-                require(report["matched"] == (phase == 9 ? 2 : 1),
-                        "unsupported survivors still have complete surviving selection counts");
-            }
             require(blueprint.value() == (success ? 42 : 41)
-                    && (!clones[0] || clones[0].value() == (success ? 42 : 41)),
+                    && (!clones[0] || (phase == 10
+                        ? report["updated"] == 1
+                          && funcall(symbol_function("value", clones[0])) == 42
+                        : clones[0].value() == (success ? 42 : 41))),
                     "post-hook success installs and rejection preserves the family");
         }
         else if (phase == 5 || phase == 6)

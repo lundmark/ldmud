@@ -550,7 +550,7 @@ string  program_name(null|object|lwobject default: F_THIS_OBJECT);
 int     program_time(object|lwobject default: F_THIS_OBJECT);
 void    replace_program(void|string) no_lightweight;
 #ifdef USE_BLUEPRINT_UPDATE
-int     update_blueprint(string|object, void|int|object*) no_lightweight;
+int     update_blueprint(string|object, void|int|object*, void|mapping) no_lightweight;
 mapping update_blueprint_result(int) no_lightweight;
 #endif
 int     find_input_to(object, object|string|closure, void|string);
@@ -627,6 +627,7 @@ int     get_eval_cost();
 #ifdef TRACE_CODE
 string *last_instructions(int, int default: F_CONST1);
 #endif
+mapping lpc_profiler(string, void|mapping) no_lightweight;
 mixed  *rusage();
 mixed&  limited(closure, ...);
 void    set_driver_hook(int, closure|int|string|mapping|string*);

@@ -145,6 +145,41 @@ free_pointer_table (struct pointer_table *ptable)
 } /* free_pointer_table() */
 
 /*-------------------------------------------------------------------------*/
+size_t
+pointer_table_bytes (size_t entries)
+
+/* Return a conservative allocation bound for a table with <entries>.
+ * Every occupied top-level slot may grow a sub-table. The second copy of
+ * the payload covers mempool block headers, alignment and unused arenas.
+ */
+
+{
+    size_t subtables = entries < PTABLE_SIZE ? entries : PTABLE_SIZE;
+    size_t bytes = sizeof(struct pointer_table)
+                 + size_mempool(sizeof(struct pointer_record));
+
+    if (entries > (SIZE_MAX - bytes) / sizeof(struct pointer_record))
+        return SIZE_MAX;
+    bytes += entries * sizeof(struct pointer_record);
+    if (subtables > (SIZE_MAX - bytes) / sizeof(struct sub_table))
+        return SIZE_MAX;
+    bytes += subtables * sizeof(struct sub_table);
+    return bytes > SIZE_MAX / 2 ? SIZE_MAX : 2 * bytes;
+} /* pointer_table_bytes() */
+
+/*-------------------------------------------------------------------------*/
+#ifdef GC_SUPPORT
+void
+note_pointer_table_refs (struct pointer_table *ptable)
+
+/* Mark the opaque table's complete mempool during garbage collection. */
+
+{
+    mempool_note_refs(ptable->pool);
+} /* note_pointer_table_refs() */
+#endif /* GC_SUPPORT */
+
+/*-------------------------------------------------------------------------*/
 static void
 cleanup_pointer_table (error_handler_t *arg)
 

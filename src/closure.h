@@ -23,6 +23,7 @@ typedef struct named_binding_s
     p_uint rank;               /* Immutable ordering within object/kind. */
     int index;                 /* Current physical resolution, or -1. */
     Bool variable;
+    Bool translated;           /* Recompute keys after a loaded update. */
     size_t key_size;
     char key[];                /* Owned canonical declaration key. */
 } named_binding_t;

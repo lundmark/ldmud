@@ -3,7 +3,7 @@
 #include "/sys/object_info.h"
 
 #if defined(__BLUEPRINT_UPDATE__) && __EFUN_DEFINED__(swap)
-object source, target;
+object source, target, shadow;
 mixed *retained;
 string source_name, target_name;
 int request, phase, recovery, checks, hook_seen, gc_supported;
@@ -29,9 +29,10 @@ void clean()
             write_file("swap-evidence.log", sprintf("PHASE %d RECOVERY %d %s\n%s\n", phase, recovery, file, evidence));
     }
     retained = 0;
+    if (shadow) destruct(shadow);
     if (target) destruct(target);
     if (source) destruct(source);
-    foreach (string file: ({"swap_target.c", "swap_hook.h", "before.gc", "pending.gc", "after.gc",
+    foreach (string file: ({"swap_target.c", "swap_shadow.c", "swap_hook.h", "before.gc", "pending.gc", "after.gc",
                            "migration-swap-fault", "migration-swap-observed"})) rm(file);
 }
 
@@ -125,6 +126,10 @@ void inspect()
         {
             require(!report["updated"] && !report["blueprint_updated"], "swap preparation failure has no partial commit");
             require(read_file("migration-swap-observed") != 0, "requested swap failure was actually reached");
+            if (phase == 6)
+                require(blueprint_outcome(report) == "SWAP_FAILED"
+                        && strstr(report["errors"][0]["message"], "cannot unswap shadow-chain object") >= 0,
+                        "swapped shadow-chain dependency reports its dedicated failure path");
             write_file("swap-evidence.log", read_file("migration-swap-observed"));
             check_values(0);
             rm("migration-swap-fault");
@@ -184,16 +189,29 @@ void submit()
 {
     rm("pending.gc");
     rm("migration-swap-observed");
+    if (phase == 6)
+    {
+        funcall(symbol_function("version", target));
+        funcall(symbol_function("value", target));
+        swapped(target, 0, 0, "selected object is resident before shadow-neighbor preparation");
+        swap(shadow, 3);
+        swapped(shadow, 1, 1, "unselected shadow neighbor is reswapped before preparation");
+    }
     request = phase == 0 ? update_blueprint(source, ({target}))
               : phase == 2 ? update_blueprint("swap_target", ({}))
                            : update_blueprint("swap_target", ({target}));
     require(update_blueprint_result(request)["status"] == "pending", "submission is deferred");
     swap(source, 3);
     swapped(source, 0, 1, "source pin prevents program swap but permits variable swap while pending");
-    swap(target, 3);
-    swapped(target, 1, 1, "older selected generation program and variables really swap while pending");
+    if (phase == 6)
+        swapped(shadow, 1, 1, "unselected shadow neighbor remains swapped while pending");
+    else
+    {
+        swap(target, 3);
+        swapped(target, 1, 1, "older selected generation program and variables really swap while pending");
+    }
     if (phase >= 3 && !recovery)
-        write_file("migration-swap-fault", sprintf("%d\n", phase - 2));
+        write_file("migration-swap-fault", sprintf("%d\n", phase == 6 ? 4 : phase - 2));
     garbage_collection("pending.gc");
     call_out(#'inspect, __ALARM_TIME__ + 1);
 }
@@ -205,6 +223,8 @@ void before_gc()
         gc_seen("before.gc");
         swapped(source, 1, 1, "source remains fully swapped after pre-admission GC");
         swapped(target, 1, 1, "old clone remains fully swapped after pre-admission GC");
+        if (phase == 6)
+            swapped(shadow, 1, 1, "shadow neighbor remains fully swapped after pre-admission GC");
         submit();
     }); publish);
     if (err) { clean(); shutdown(1); }
@@ -220,6 +240,14 @@ void preswap()
         swap(source, 3); swap(target, 3);
         swapped(source, 1, 1, "source program and variables really swap before admission");
         swapped(target, 1, 1, "old target program and variables really swap before admission");
+        if (phase == 6)
+        {
+            require(object_info(shadow, OI_PROG_REFS) == 1,
+                    sprintf("shadow-neighbor fixture has a sole-owner program (%d)",
+                            object_info(shadow, OI_PROG_REFS)));
+            swap(shadow, 3);
+            swapped(shadow, 1, 1, "shadow neighbor program and variables really swap before admission");
+        }
         garbage_collection("before.gc");
         call_out(#'before_gc, 1);
     }); publish);
@@ -228,7 +256,7 @@ void preswap()
 
 void next()
 {
-    if (phase == 6
+    if (phase == 7
 #ifndef __BLUEPRINT_UPDATE_TESTING__
         || phase == 3
 #endif
@@ -258,10 +286,19 @@ void next()
         write_file("swap_target.c", "#pragma init_variables\n#include \"swap_hook.h\"\nmixed *payload; int *fresh=({5}); int retained;\n"
                   "int version(){return 3;} mixed *defaults(){return fresh;}\n" + common);
     }
+    if (phase == 6)
+    {
+        write_file("swap_shadow.c", "int retained;\n"
+                   "int start(object ob){return shadow(ob);}\n");
+        shadow = load_object("swap_shadow");
+        require(shadow.start(target), "swapped-neighbor fixture attaches a shadow");
+    }
     release_trace();
     call_out(#'preswap, 1);
 }
 #endif
+
+int query_allow_shadow(object ob) { return 1; }
 
 string *epilog(int flag)
 {

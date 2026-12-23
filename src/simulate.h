@@ -13,7 +13,7 @@
 
 #ifdef USE_BLUEPRINT_UPDATE
 extern void compile_update_candidate(string_t *origin, program_t *expected,
-                                     program_t **result);
+                                     program_t **result, Bool loaded_parents);
 #endif
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
 #define COMPILE_TEST_DIAGNOSTIC 1
@@ -305,6 +305,18 @@ extern char *filesystem_encoding;
 extern Bool catch_instruction (int flags, unsigned int offset, volatile svalue_t ** volatile i_sp, bytecode_p i_pc, svalue_t * i_fp, int32 reserve_cost, int32 limit_eval, svalue_t *i_context);
 extern void check_shadow_sent (object_t *ob);
 extern void assert_shadow_sent (object_t *ob);
+
+enum shadow_program_result
+{
+    SHADOW_PROGRAM_VALID,
+    SHADOW_PROGRAM_NO_SHADOW,
+    SHADOW_PROGRAM_NOMASK
+};
+
+extern enum shadow_program_result validate_shadow_programs(program_t *shadow,
+                                                           program_t *victim,
+                                                           string_t **function);
+
 extern void init_empty_callback (callback_t *cb);
 extern int  setup_function_callback_base(callback_t *cb, svalue_t ob, string_t *fun, int nargs, svalue_t * args, bool no_warn);
 #define setup_function_callback(cb,ob,fun,nargs,args) setup_function_callback_base(cb,ob,fun,nargs,args,false)

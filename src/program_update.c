@@ -17,6 +17,7 @@
 #include "efuns.h"
 #include "array.h"
 #include "closure.h"
+#include "comm.h"
 #include "backend.h"
 #include "exec.h"
 #include "gcollect.h"
@@ -110,6 +111,7 @@ program_dependencies_clear (object_t *ob)
 enum update_root
 {
     UPDATE_ORIGIN, UPDATE_SCHEMAS, UPDATE_DIAGNOSTICS, UPDATE_RUNTIME_DIAGNOSTICS,
+    UPDATE_CASCADE_PROGRAMS, UPDATE_CASCADE_ORDER, UPDATE_CASCADE_SCAN,
     UPDATE_SOURCE, UPDATE_TARGETS,
     UPDATE_BLUEPRINT_SCHEMA, UPDATE_BLUEPRINT_DEFAULTS,
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
@@ -135,6 +137,39 @@ typedef struct named_translation_s
     int index;                   /* Precomputed location; -1 is inactive. */
 } named_translation_t;
 
+typedef struct cascade_family_s
+{
+    string_t *name;                /* Borrowed from UPDATE_CASCADE_SCAN. */
+    object_t *blueprint;           /* Borrowed during one discovery pass. */
+    unsigned int distance;
+    unsigned char distance_state;
+} cascade_family_t;
+
+#define CASCADE_SCAN_CHUNK_SIZE 128
+
+typedef struct cascade_program_chunk_s
+{
+    struct cascade_program_chunk_s *next;
+    size_t count;
+    program_t *item[CASCADE_SCAN_CHUNK_SIZE];
+} cascade_program_chunk_t;
+
+typedef struct cascade_object_chunk_s
+{
+    struct cascade_object_chunk_s *next;
+    size_t count;
+    object_t *item[CASCADE_SCAN_CHUNK_SIZE];
+} cascade_object_chunk_t;
+
+typedef struct cascade_scan_s
+{
+    size_t count;
+    cascade_program_chunk_t *programs;
+    cascade_program_chunk_t *programs_tail;
+    cascade_object_chunk_t *objects;
+    cascade_family_t family[];
+} cascade_scan_t;
+
 /* Primitive snapshots only: no object, program, binding or Python ownership.
  * Count and fill passes never allocate or release references. The bounded
  * byte reservation also covers the later LPC mappings and copied strings.
@@ -147,6 +182,7 @@ typedef struct update_diagnostic_s
     p_int candidate_generation;
     Bool blueprint;
     Bool variable;
+    Bool shadow_function;
     size_t key_size;
     char object[MAXPATHLEN + 2];
     char key[SCHEMA_NAMED_KEY_SIZE];
@@ -163,6 +199,7 @@ typedef struct program_update_request_s
     object_t *owner;              /* Non-owning; destruction unlinks it. */
     program_t *source_program;    /* Exact generation, independently pinned. */
     program_t *candidate;         /* Unpublished program, independently rooted. */
+    struct pointer_table *cohort; /* Objects receiving the candidate program. */
     program_update_variables_t *variables;
     svalue_t roots[UPDATE_NUM_ROOTS];
     p_int id;
@@ -181,6 +218,9 @@ typedef struct program_update_request_s
     char failure_message[2 * MAXPATHLEN + 256];
     time_t completed_at;
     Bool source_from_path;
+    Bool loaded_parents;
+    Bool cascade;
+    Bool cascade_not_run;
     Bool source_has_clones;
     Bool explicit_selection;
     Bool terminal;
@@ -188,6 +228,10 @@ typedef struct program_update_request_s
     Bool blueprint_updated;
     Bool busy;                   /* Admission or current backend evaluation. */
     Bool canceled;
+    struct program_update_request_s *cascade_parent;
+    struct program_update_request_s *cascade_next;
+    cascade_scan_t *cascade_scan;
+    size_t cascade_scan_bytes;
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     int pipeline_countdown;       /* Private complete-request failure sweep. */
     int pipeline_steps;
@@ -209,6 +253,30 @@ static stack_gap_guard_t preparation_guard;
 static stack_gap_guard_t *previous_preparation_guard;
 static Bool preparation_guard_active;
 static p_int last_id;
+
+static schema_budget_t *
+request_budget (program_update_request_t *request)
+
+/* Return the byte/work/slot allowance shared by a cascade root and its steps. */
+
+{
+    return request->cascade_parent ? &request->cascade_parent->budget
+                                   : &request->budget;
+} /* request_budget() */
+
+static void
+release_cascade_vector (program_update_request_t *request, int root)
+
+/* Release one charged retained cascade vector. */
+
+{
+    svalue_t *value = &request->roots[root];
+
+    if (value->type == T_POINTER)
+        request_budget(request)->bytes += sizeof(vector_t)
+                                         + VEC_SIZE(value->u.vec) * sizeof(svalue_t);
+    free_svalue(value);
+} /* release_cascade_vector() */
 
 static svalue_t *report_field(mapping_t *report, const char *name);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
@@ -524,6 +592,11 @@ release_inputs (program_update_request_t *request)
 {
     int i;
     release_variables(request);
+    if (request->cohort)
+    {
+        free_pointer_table(request->cohort);
+        request->cohort = NULL;
+    }
     for (i = UPDATE_SOURCE; i < UPDATE_NUM_ROOTS; i++)
     {
         free_svalue(&request->roots[i]);
@@ -551,6 +624,41 @@ release_inputs (program_update_request_t *request)
 } /* release_inputs() */
 
 static void
+release_cascade_scan (program_update_request_t *request)
+
+/* Free the temporary discovery scan and credit its charged storage. */
+
+{
+    cascade_scan_t *scan = request->cascade_scan;
+
+    if (scan)
+    {
+        cascade_program_chunk_t *programs = scan->programs;
+        cascade_object_chunk_t *objects = scan->objects;
+
+        request->cascade_scan = NULL;
+        while (programs)
+        {
+            cascade_program_chunk_t *next = programs->next;
+            xfree(programs);
+            programs = next;
+        }
+        while (objects)
+        {
+            cascade_object_chunk_t *next = objects->next;
+            xfree(objects);
+            objects = next;
+        }
+        xfree(scan);
+    }
+    free_svalue(&request->roots[UPDATE_CASCADE_SCAN]);
+    put_number(&request->roots[UPDATE_CASCADE_SCAN], 0);
+    /* The charge is tracked in cascade_scan_bytes; count_refs asserts that no scan survives. */
+    request_budget(request)->bytes += request->cascade_scan_bytes;
+    request->cascade_scan_bytes = 0;
+} /* release_cascade_scan() */
+
+static void
 free_request (program_update_request_t *request)
 
 /* Release <request> while it remains busy and globally rooted, then unlink
@@ -564,9 +672,27 @@ free_request (program_update_request_t *request)
 
 {
     program_update_request_t **link;
+    program_update_request_t *step;
     stack_gap_guard_t guard = { MY_FALSE };
     stack_gap_guard_t *previous = set_stack_gap_guard(&guard);
     request->busy = MY_TRUE;
+    if (request->cascade_parent)
+    {
+        link = &request->cascade_parent->cascade_next;
+        while (*link && *link != request)
+            link = &(*link)->cascade_next;
+        if (*link)
+            *link = request->cascade_next;
+        request->cascade_parent = NULL;
+        request->cascade_next = NULL;
+    }
+    while ((step = request->cascade_next))
+    {
+        request->cascade_next = step->cascade_next;
+        step->cascade_parent = NULL;
+        step->cascade_next = NULL;
+        free_request(step);
+    }
     unlink_owner(request);
     unlink_work(&pending, request);
     unlink_work(&batch, request);
@@ -575,6 +701,9 @@ free_request (program_update_request_t *request)
     free_svalue(&request->roots[UPDATE_SCHEMAS]);
     free_svalue(&request->roots[UPDATE_DIAGNOSTICS]);
     free_svalue(&request->roots[UPDATE_RUNTIME_DIAGNOSTICS]);
+    release_cascade_vector(request, UPDATE_CASCADE_PROGRAMS);
+    release_cascade_vector(request, UPDATE_CASCADE_ORDER);
+    release_cascade_scan(request);
     if (request->diagnostics) xfree(request->diagnostics);
     link = &requests;
     while (*link != request)
@@ -616,7 +745,7 @@ expire_reports (void)
     for (request = requests; request; request = next)
     {
         next = request->next;
-        if (!request->terminal || request->busy)
+        if (request->cascade_parent || !request->terminal || request->busy)
             continue;
         if (now - request->completed_at >= BLUEPRINT_UPDATE_REPORT_TTL)
             free_request(request);
@@ -627,7 +756,7 @@ expire_reports (void)
     {
         oldest = NULL;
         for (request = requests; request; request = request->next)
-            if (request->terminal && !request->busy
+            if (!request->cascade_parent && request->terminal && !request->busy
              && (!oldest || request->completed_at < oldest->completed_at
               || (request->completed_at == oldest->completed_at
                && request->id < oldest->id)))
@@ -685,6 +814,8 @@ object_error(program_update_request_t *request, object_t *object,
     request_error(request, code, message);
 }
 
+static void cascade_scan_charge(program_update_request_t *, size_t *);
+
 static Bool
 same_family (object_t *object, string_t *origin)
 
@@ -699,16 +830,19 @@ same_family (object_t *object, string_t *origin)
 static const char *
 object_problem(object_t *object, string_t *origin, Bool source,
                Bool check_family, const char **reason,
-               program_update_request_t *request)
+               program_update_request_t *request, size_t *scan_used)
 
 /* Nonallocating classification, also usable at the final publication check.
- * Unswapping belongs to the rooted preflight wrapper below. */
+ * With <scan_used> (cascade discovery only), it charges the scan and work
+ * bounds and may raise. Unswapping belongs to the rooted preflight wrapper
+ * below.
+ */
 
 {
     const char *name, *program_name;
     size_t length;
     replace_ob_t *replacement;
-    if (!object || object->flags & (O_DESTRUCTED | O_REPLACED | O_SHADOW)
+    if (!object || object->flags & (O_DESTRUCTED | O_REPLACED)
      || object == master_ob || object == simul_efun_object)
     {
         *reason = "unsupported object.";
@@ -723,14 +857,16 @@ object_problem(object_t *object, string_t *origin, Bool source,
 
         for (i = 1; i < VEC_SIZE(simul_efun_vector); i++)
         {
-            if (request)
+            if (scan_used)
+                cascade_scan_charge(request, scan_used);
+            else if (request)
             {
-                if (!request->budget.work)
+                if (!request_budget(request)->work)
                 {
                     *reason = "object classification work limit exceeded.";
                     return "RUNTIME_DEPENDENCY_LIMIT";
                 }
-                request->budget.work--;
+                request_budget(request)->work--;
             }
             if (simul_efun_vector->item[i].type == T_STRING
              && find_object(simul_efun_vector->item[i].u.str) == object)
@@ -772,14 +908,16 @@ object_problem(object_t *object, string_t *origin, Bool source,
     if (check_family)
         for (replacement = obj_list_replace; replacement; replacement = replacement->next)
         {
-            if (request)
+            if (scan_used)
+                cascade_scan_charge(request, scan_used);
+            else if (request)
             {
-                if (!request->budget.work)
+                if (!request_budget(request)->work)
                 {
                     *reason = "replacement classification work limit exceeded.";
                     return "RUNTIME_DEPENDENCY_LIMIT";
                 }
-                request->budget.work--;
+                request_budget(request)->work--;
             }
             if (same_family(replacement->ob, origin))
                 {
@@ -792,15 +930,18 @@ object_problem(object_t *object, string_t *origin, Bool source,
 
 static void
 validate_object(object_t *object, string_t *origin, Bool source,
-                Bool check_family, program_update_request_t *request)
+                Bool check_family, program_update_request_t *request,
+                size_t *scan_used)
 {
     const char *reason = NULL;
-    const char *code = object_problem(object, origin, source, check_family, &reason, request);
+    const char *code = object_problem(object, origin, source, check_family,
+                                      &reason, request, scan_used);
     if (code && !strcmp(code, "SWAP_FAILED"))
     {
         if (SWAP_TEST_FAIL(request, 1) || load_ob_from_swap(object) < 0)
             object_error(request, object, "SWAP_FAILED", "cannot unswap object.");
-        code = object_problem(object, origin, source, check_family, &reason, request);
+        code = object_problem(object, origin, source, check_family,
+                              &reason, request, scan_used);
     }
     if (code) object_error(request, object, code, reason);
 }
@@ -823,7 +964,8 @@ validate_source (program_update_request_t *request, Bool check_family)
     source = request->roots[UPDATE_SOURCE].u.ob;
     if (source->flags & O_DESTRUCTED)
         request_error(request, "SOURCE_INVALIDATED", "Captured source was destructed.");
-    validate_object(source, request->roots[UPDATE_ORIGIN].u.str, MY_TRUE, check_family, request);
+    validate_object(source, request->roots[UPDATE_ORIGIN].u.str, MY_TRUE,
+                    check_family, request, NULL);
     if (source->prog != request->source_program)
         request_error(request, "SOURCE_INVALIDATED", "Captured source program changed.");
 } /* validate_source() */
@@ -845,7 +987,7 @@ program_update_compilation_valid (void)
      || active->roots[UPDATE_SOURCE].type != T_OBJECT)
         return MY_FALSE;
     source = active->roots[UPDATE_SOURCE].u.ob;
-    if (!(source->flags & (O_DESTRUCTED | O_REPLACED | O_SHADOW | O_CLONE))
+    if (!(source->flags & (O_DESTRUCTED | O_REPLACED | O_CLONE))
      && source->prog == active->source_program
      && active->source_program->blueprint == source
      && same_family(source, active->roots[UPDATE_ORIGIN].u.str))
@@ -857,13 +999,25 @@ program_update_compilation_valid (void)
 static void
 request_bytes(program_update_request_t *request, size_t bytes)
 {
-    if (bytes >= request->budget.bytes)
+    schema_budget_t *budget = request_budget(request);
+
+    if (bytes >= budget->bytes)
     {
         incomplete_evidence(request, "REPORT_SIZE_LIMIT", "Request/report storage limit exceeded; evidence is incomplete.");
         errorf("update_blueprint(): request/report storage limit exceeded.\n");
     }
-    request->budget.bytes -= bytes;
+    budget->bytes -= bytes;
 }
+
+static void
+cascade_scan_bytes (program_update_request_t *request, size_t bytes)
+
+/* Charge temporary discovery storage until release_cascade_scan(). */
+
+{
+    request_bytes(request, bytes);
+    request->cascade_scan_bytes += bytes;
+} /* cascade_scan_bytes() */
 
 void
 program_update_compile_failure(const char *code, const char *message)
@@ -1012,16 +1166,18 @@ validate_targets (program_update_request_t *request, Bool admission)
         if (!targets && (!(object->flags & O_CLONE) || !same_family(object, origin)))
             continue;
         if (admission)
-            validate_object(object, origin, MY_FALSE, MY_TRUE, request);
+            validate_object(object, origin, MY_FALSE, MY_TRUE, request, NULL);
         else
         {
             const char *reason = NULL;
-            const char *code = object_problem(object, origin, MY_FALSE, MY_TRUE, &reason, request);
+            const char *code = object_problem(object, origin, MY_FALSE, MY_TRUE,
+                                              &reason, request, NULL);
             if (code && !strcmp(code, "SWAP_FAILED"))
             {
                 if (SWAP_TEST_FAIL(request, 1) || load_ob_from_swap(object) < 0)
                     object_error(request, object, "SWAP_FAILED", "cannot unswap object.");
-                code = object_problem(object, origin, MY_FALSE, MY_TRUE, &reason, request);
+                code = object_problem(object, origin, MY_FALSE, MY_TRUE,
+                                      &reason, request, NULL);
             }
             if (code)
             {
@@ -1040,6 +1196,170 @@ validate_targets (program_update_request_t *request, Bool admission)
     }
 } /* validate_targets() */
 
+static object_t *
+shadow_chain_base(object_t *ob)
+
+/* Return the original victim at the bottom of <ob>'s shadow chain. */
+
+{
+    while (ob->flags & O_SHADOW && O_GET_SHADOW(ob)->shadowing)
+        ob = O_GET_SHADOW(ob)->shadowing;
+    return ob;
+} /* shadow_chain_base() */
+
+static int
+lowest_shadow_cohort_member(program_update_request_t *request, object_t *ob,
+                            size_t *work, object_t **base)
+
+/* Return 1 if <ob> is the first cohort member in its shadow chain, 0 if a
+ * lower cohort member exists or it has no chain, and -1 if <work> is spent.
+ * Store the chain base for a lowest member in <base>, if requested.
+ */
+
+{
+    object_t *member;
+
+    if (base)
+        *base = NULL;
+    if (!(ob->flags & O_SHADOW))
+        return 0;
+    member = ob;
+    while (member->flags & O_SHADOW && O_GET_SHADOW(member)->shadowing)
+    {
+        if (work && !*work)
+            return -1;
+        if (work)
+            (*work)--;
+        member = O_GET_SHADOW(member)->shadowing;
+        if (lookup_pointer(request->cohort, member))
+            return 0;
+    }
+    if (base)
+        *base = member;
+    return 1;
+} /* lowest_shadow_cohort_member() */
+
+static void
+prepare_shadow_neighbors(program_update_request_t *request, object_t *ob)
+
+/* Load the base and every member of the shadow chain containing <ob>.
+ * The selected object itself was loaded by target validation.
+ */
+
+{
+    object_t *member;
+
+    if (!(ob->flags & O_SHADOW))
+        return;
+    member = shadow_chain_base(ob);
+    for (;;)
+    {
+        object_t *next;
+        if (member->flags & O_DESTRUCTED)
+            break;
+        if (!request_budget(request)->work)
+            request_error(request, "RUNTIME_DEPENDENCY_LIMIT",
+                          "shadow dependency work limit exceeded.");
+        request_budget(request)->work--;
+        if (O_PROG_SWAPPED(member)
+         && (SWAP_TEST_FAIL(request, 4) || load_ob_from_swap(member) < 0))
+            object_error(request, member, "SWAP_FAILED",
+                         "cannot unswap shadow-chain object.");
+        if (!(member->flags & O_SHADOW)
+         || !(next = O_GET_SHADOW(member)->shadowed_by))
+            break;
+        member = next;
+    }
+} /* prepare_shadow_neighbors() */
+
+static object_t *
+next_cohort_candidate(program_update_request_t *request, vector_t *targets,
+                      object_t **cursor, size_t *index)
+
+/* Return the next selected clone which will receive the candidate program. */
+
+{
+    program_t *candidate = request->source_from_path
+                           ? request->candidate : request->source_program;
+
+    while (targets || *cursor)
+    {
+        object_t *object;
+
+        if (targets)
+        {
+            if (*index == VEC_SIZE(targets))
+                return NULL;
+            object = targets->item[*index].type == T_OBJECT
+                     ? targets->item[*index].u.ob : NULL;
+            (*index)++;
+        }
+        else
+        {
+            object = *cursor;
+            *cursor = object->next_all;
+        }
+        if (!object || object->flags & O_DESTRUCTED || !(object->flags & O_CLONE)
+         || object->prog == candidate
+         || (!targets && !same_family(object, request->roots[UPDATE_ORIGIN].u.str)))
+            continue;
+        return object;
+    }
+    return NULL;
+} /* next_cohort_candidate() */
+
+static void
+prepare_shadow_cohort_member(program_update_request_t *request, object_t *ob)
+
+/* Prepare the chain only from its lowest cohort member. */
+
+{
+    int lowest = lowest_shadow_cohort_member(request, ob,
+                                             &request_budget(request)->work,
+                                             NULL);
+
+    if (lowest < 0)
+        request_error(request, "RUNTIME_DEPENDENCY_LIMIT",
+                      "shadow dependency work limit exceeded.");
+    if (lowest)
+        prepare_shadow_neighbors(request, ob);
+} /* prepare_shadow_cohort_member() */
+
+static void
+prepare_update_cohort(program_update_request_t *request)
+
+/* Record exactly the objects which will receive the candidate. The table is
+ * prepared before diagnostics and retained through final validation, so pair
+ * checks account for both sides changing without quadratic target scans.
+ */
+
+{
+    vector_t *targets = request->explicit_selection
+                        ? request->roots[UPDATE_TARGETS].u.vec : NULL;
+    object_t *object, *cursor = obj_list;
+    size_t index = 0;
+
+    assert(!request->cohort);
+    request_bytes(request, pointer_table_bytes(request->matched + 1));
+    PIPELINE_TEST_STEP(request, "update cohort allocation", MY_TRUE);
+    request->cohort = new_pointer_table();
+    if (!request->cohort)
+        outofmemory("blueprint update cohort");
+    if (request->source_from_path)
+    {
+        object = request->roots[UPDATE_SOURCE].u.ob;
+        register_pointer(request->cohort, object);
+    }
+    while ((object = next_cohort_candidate(request, targets, &cursor, &index)))
+        register_pointer(request->cohort, object);
+    if (request->source_from_path)
+        prepare_shadow_cohort_member(request, request->roots[UPDATE_SOURCE].u.ob);
+    cursor = obj_list;
+    index = 0;
+    while ((object = next_cohort_candidate(request, targets, &cursor, &index)))
+        prepare_shadow_cohort_member(request, object);
+} /* prepare_update_cohort() */
+
 static void
 describe_schemas (program_update_request_t *request)
 
@@ -1053,7 +1373,7 @@ describe_schemas (program_update_request_t *request)
                         ? request->roots[UPDATE_TARGETS].u.vec : NULL;
     svalue_t *root = &request->roots[UPDATE_SCHEMAS];
     size_t scanned = 0, count = 0, work = 0;
-    schema_budget_t *budget = &request->budget;
+    schema_budget_t *budget = request_budget(request);
     Bool compatible = MY_TRUE;
     size_t capacity = targets ? VEC_SIZE(targets) : 0;
     object_t *object;
@@ -1080,9 +1400,10 @@ describe_schemas (program_update_request_t *request)
         put_array(defaults, allocate_array(candidate->num_variables));
         if (stack_gap_guard_failed())
             errorf("update_blueprint(): memory pressure preparing source defaults.\n");
-        if (!program_schema_compare(request->source_program, candidate,
-                                    &request->roots[UPDATE_BLUEPRINT_SCHEMA],
-                                    budget, defaults->u.vec, MY_TRUE))
+        if (!program_schema_compare(
+                request->source_program, candidate,
+                &request->roots[UPDATE_BLUEPRINT_SCHEMA], budget,
+                defaults->u.vec, MY_TRUE, request->loaded_parents))
             compatible = MY_FALSE;
     }
     if (!targets)
@@ -1107,12 +1428,16 @@ describe_schemas (program_update_request_t *request)
         svalue_t *added;
         if (request->source_has_clones)
         {
-            if (!program_schema_compare(request->source_program, candidate, row, budget,
-                                        request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec, MY_FALSE))
+            if (!program_schema_compare(
+                    request->source_program, candidate, row, budget,
+                    request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec,
+                    MY_FALSE, request->loaded_parents))
                 compatible = MY_FALSE;
         }
-        else if (!program_schema_compare_blueprint(request->source_program, candidate,
-                     row, budget, &request->roots[UPDATE_BLUEPRINT_SCHEMA]))
+        else if (!program_schema_compare_blueprint(
+                     request->source_program, candidate, row, budget,
+                     &request->roots[UPDATE_BLUEPRINT_SCHEMA],
+                     request->loaded_parents))
             compatible = MY_FALSE;
         put_number(report_field(row->u.map, "blueprint"), 1);
         added = report_field(request->roots[UPDATE_BLUEPRINT_SCHEMA].u.map, "added");
@@ -1146,7 +1471,7 @@ describe_schemas (program_update_request_t *request)
             continue;
         const char *reason;
         if (object_problem(object, request->roots[UPDATE_ORIGIN].u.str,
-                           MY_FALSE, MY_TRUE, &reason, request)) continue;
+                           MY_FALSE, MY_TRUE, &reason, request, NULL)) continue;
         for (previous = 0; previous < count; previous++)
         {
             svalue_t *generation;
@@ -1163,11 +1488,11 @@ describe_schemas (program_update_request_t *request)
             continue;
         if (count == request->target_limit + (request->source_from_path ? 1 : 0))
             errorf("update_blueprint(): schema generation limit exceeded.\n");
-        if (!program_schema_compare(object->prog, candidate,
-                               &root->u.vec->item[count++], budget,
-                               request->source_from_path
-                                   ? request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec : NULL,
-                               MY_FALSE))
+        if (!program_schema_compare(
+                object->prog, candidate, &root->u.vec->item[count++], budget,
+                request->source_from_path
+                    ? request->roots[UPDATE_BLUEPRINT_DEFAULTS].u.vec : NULL,
+                MY_FALSE, request->loaded_parents))
             compatible = MY_FALSE;
         if (!budget->bytes)
             break;
@@ -1216,9 +1541,9 @@ variable_schema (program_update_request_t *request, program_t *old)
     vector_t *schemas = request->roots[UPDATE_SCHEMAS].u.vec;
     for (size_t i = 0; i < VEC_SIZE(schemas); i++)
     {
-        if (!request->budget.work)
+        if (!request_budget(request)->work)
             errorf("update_blueprint(): variable generation work limit exceeded.\n");
-        request->budget.work--;
+        request_budget(request)->work--;
         if (report_field(schemas->item[i].u.map, "old_generation")->u.number
              == old->schema_generation)
             return schemas->item[i].u.map;
@@ -1241,24 +1566,30 @@ static Bool
 diagnostic_work(diagnostic_capture_t *capture)
 {
     if (capture->limit) return MY_FALSE;
-    if (!capture->request->budget.work)
+    if (!request_budget(capture->request)->work)
     {
         capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
         return MY_FALSE;
     }
-    capture->request->budget.work--;
+    request_budget(capture->request)->work--;
     return MY_TRUE;
 }
 
 static void
 capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
-                   const char *code, const char *message, named_binding_t *binding)
+                   const char *code, const char *message,
+                   named_binding_t *binding, string_t *function)
 
-/* Called with a live owner and stable weak inventory. Copy bytes only. */
+/* Called with a live owner and stable weak inventory. Resolve only bounded
+ * declaration identity and copy bytes.
+ */
 
 {
     update_diagnostic_t *row;
     program_update_request_t *request = capture->request;
+    char loaded_key[SCHEMA_NAMED_KEY_SIZE];
+    const char *key = binding ? binding->key : NULL;
+    size_t key_size = binding ? binding->key_size : 0;
     size_t length = mstrsize(ob->name);
     size_t slash = compat_mode ? 0 : 1;
     if (!capture->code)
@@ -1267,8 +1598,22 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
         capture->message = message;
     }
     if (capture->limit) return;
+    if (binding && binding->index >= 0
+     && (request->loaded_parents || binding->translated))
+    {
+        key_size = program_schema_named_key(
+            ob->prog, binding->index, binding->inherited, binding->variable,
+            loaded_key, request_budget(request), request->loaded_parents);
+        if (!key_size)
+        {
+            capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+            return;
+        }
+        key = loaded_key;
+    }
     if (length + slash >= sizeof(row->object)
-     || (binding && binding->key_size > sizeof(row->key))
+     || (binding && key_size > sizeof(row->key))
+     || (function && mstrsize(function) + 1 > sizeof(row->key))
      || capture->count >= SIZE_MAX / UPDATE_DIAGNOSTIC_BYTES)
     {
         capture->limit = "REPORT_SIZE_LIMIT";
@@ -1287,33 +1632,55 @@ capture_diagnostic(diagnostic_capture_t *capture, object_t *ob,
     row = &request->diagnostics[capture->count++];
     *row = (update_diagnostic_t){ .code = code, .message = message,
         .blueprint = !(ob->flags & O_CLONE),
-        .old_generation = ob->flags & O_SWAPPED ? 0 : ob->prog->schema_generation,
+        .old_generation = ob->flags & O_SWAPPED
+                       || !lookup_pointer(request->cohort, ob)
+                          ? 0 : ob->prog->schema_generation,
         .candidate_generation = request->candidate_generation };
     if (slash) row->object[0] = '/';
     memcpy(row->object + slash, get_txt(ob->name), length + 1);
     if (binding)
     {
         row->variable = binding->variable;
-        row->key_size = binding->key_size;
-        memcpy(row->key, binding->key, binding->key_size);
+        row->key_size = key_size;
+        memcpy(row->key, key, key_size);
+    }
+    else if (function)
+    {
+        row->shadow_function = MY_TRUE;
+        row->key_size = mstrsize(function) + 1;
+        memcpy(row->key, get_txt(function), row->key_size);
     }
 }
 
 static int
-resolve_named_binding(program_update_request_t *request, program_t *candidate,
-                      named_binding_t *binding, Bool *ambiguous)
+resolve_named_binding(program_update_request_t *request, program_t *old,
+                      program_t *candidate, named_binding_t *binding,
+                      Bool *ambiguous)
 {
-    char key[SCHEMA_NAMED_KEY_SIZE];
+    char expected[SCHEMA_NAMED_KEY_SIZE], key[SCHEMA_NAMED_KEY_SIZE];
+    size_t expected_size = binding->key_size;
     int index = -1;
     int limit = binding->variable ? candidate->num_variables : candidate->num_functions;
+    Bool recompute = request->loaded_parents || binding->translated;
     *ambiguous = MY_FALSE;
     if (binding->index < 0) return -1;
+    if (recompute)
+    {
+        expected_size = program_schema_named_key(
+            old, binding->index, binding->inherited, binding->variable,
+            expected, request_budget(request), request->loaded_parents);
+        if (!expected_size)
+            return -1;
+    }
     for (int i = 0; i < limit; i++)
     {
-        size_t size = program_schema_named_key(candidate, i, binding->inherited,
-                                              binding->variable, key, &request->budget);
-        if (!request->budget.work) return -1;
-        if (size != binding->key_size || memcmp(key, binding->key, size)) continue;
+        size_t size = program_schema_named_key(
+            candidate, i, binding->inherited, binding->variable, key,
+            request_budget(request), request->loaded_parents);
+        if (!request_budget(request)->work) return -1;
+        if (size != expected_size
+         || memcmp(key, recompute ? expected : binding->key, size))
+            continue;
         if (index >= 0) *ambiguous = MY_TRUE;
         else index = i;
     }
@@ -1333,6 +1700,82 @@ existing_report_field(mapping_t *map, const char *name)
     return get_map_value(map, &key);
 }
 
+static program_t *
+post_update_program(program_update_request_t *request, object_t *ob)
+
+/* Return the program <ob> will have if this request commits. */
+
+{
+    if (request->cohort && lookup_pointer(request->cohort, ob))
+        return request->source_from_path ? request->candidate
+                                         : request->source_program;
+    return ob->prog;
+} /* post_update_program() */
+
+static void
+capture_shadow_pair(diagnostic_capture_t *capture, object_t *shadow,
+                    object_t *victim)
+
+/* Validate one post-update shadow against the chain's base object. */
+
+{
+    program_t *shadow_program, *victim_program;
+    enum shadow_program_result result;
+    string_t *function;
+    size_t work;
+
+    if (!shadow || !victim
+     || shadow->flags & O_DESTRUCTED || victim->flags & O_DESTRUCTED)
+        return;
+    shadow_program = post_update_program(capture->request, shadow);
+    victim_program = post_update_program(capture->request, victim);
+    work = (size_t)shadow_program->num_function_names + 1;
+    if (request_budget(capture->request)->work < work)
+    {
+        request_budget(capture->request)->work = 0;
+        capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+        return;
+    }
+    request_budget(capture->request)->work -= work;
+    result = validate_shadow_programs(shadow_program, victim_program, &function);
+    if (result == SHADOW_PROGRAM_NO_SHADOW)
+        capture_diagnostic(capture, shadow, "SHADOW_INCOMPATIBLE",
+                           "Post-update shadow chain has a no_shadow base program.", NULL, NULL);
+    else if (result == SHADOW_PROGRAM_NOMASK)
+        capture_diagnostic(capture, shadow, "SHADOW_INCOMPATIBLE",
+                           "Post-update shadow clashes with a nomask base function.", NULL, function);
+} /* capture_shadow_pair() */
+
+static void
+capture_shadow_diagnostics(diagnostic_capture_t *capture, object_t *ob)
+
+/* Check an affected chain once, from every shadow against its base object. */
+
+{
+    object_t *base, *member;
+    int lowest;
+
+    lowest = lowest_shadow_cohort_member(capture->request, ob,
+                                         &request_budget(capture->request)->work,
+                                         &base);
+    if (lowest < 0)
+    {
+        capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+        return;
+    }
+    if (!lowest)
+        return;
+    member = base->flags & O_SHADOW
+             ? O_GET_SHADOW(base)->shadowed_by : NULL;
+    while (member && !capture->limit)
+    {
+        object_t *next = member->flags & O_SHADOW
+                         ? O_GET_SHADOW(member)->shadowed_by : NULL;
+        capture_shadow_pair(capture, member, base);
+        member = next;
+    }
+} /* capture_shadow_diagnostics() */
+
 static void
 capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phase)
 {
@@ -1341,10 +1784,11 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
     program_dependency_t *link;
     const char *reason = NULL;
     const char *problem = object_problem(ob, request->roots[UPDATE_ORIGIN].u.str,
-                                        !(ob->flags & O_CLONE), MY_TRUE, &reason, request);
+                                        !(ob->flags & O_CLONE), MY_TRUE, &reason,
+                                        request, NULL);
     if (problem)
     {
-        if (phase == 0) capture_diagnostic(capture, ob, problem, reason, NULL);
+        if (phase == 0) capture_diagnostic(capture, ob, problem, reason, NULL, NULL);
         if (!strcmp(problem, "RUNTIME_DEPENDENCY_LIMIT")) capture->limit = problem;
         return;
     }
@@ -1362,9 +1806,10 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             blocks = existing_report_field(schema, ob->flags & O_CLONE ? "blockers" : "blueprint_blockers");
             if (blocks->type == T_POINTER && VEC_SIZE(blocks->u.vec))
                 capture_diagnostic(capture, ob, "SCHEMA_INCOMPATIBLE",
-                    "This instance has incompatible schema or defaults; see its generation evidence.", NULL);
+                    "This instance has incompatible schema or defaults; see its generation evidence.", NULL, NULL);
             break;
         }
+        capture_shadow_diagnostics(capture, ob);
     }
     else if (phase == 1)
     {
@@ -1381,18 +1826,18 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
         }
         if (coroutine && first_coroutine)
             capture_diagnostic(capture, ob, "LIVE_COROUTINE",
-                               "Unfinished coroutine depends on the current program.", NULL);
+                               "Unfinished coroutine depends on the current program.", NULL, NULL);
         if (closure)
             capture_diagnostic(capture, ob, "LIVE_CLOSURE",
-                               "Live closure depends on the current program.", NULL);
+                               "Live closure depends on the current program.", NULL, NULL);
         if (coroutine && !first_coroutine)
             capture_diagnostic(capture, ob, "LIVE_COROUTINE",
-                               "Unfinished coroutine depends on the current program.", NULL);
+                               "Unfinished coroutine depends on the current program.", NULL, NULL);
 #ifdef USE_PYTHON
-        if (python_program_has_handles(ob, &request->budget.work))
+        if (python_program_has_handles(ob, &request_budget(request)->work))
             capture_diagnostic(capture, ob, "PYTHON_HANDLE",
-                               "Live Python handle depends on the current program.", NULL);
-        if (!request->budget.work) capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
+                               "Live Python handle depends on the current program.", NULL, NULL);
+        if (!request_budget(request)->work) capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
 #endif
     }
     else
@@ -1402,8 +1847,9 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             Bool ambiguous, native = MY_FALSE;
             const char *code;
             if (!diagnostic_work(capture)) return;
-            int index = resolve_named_binding(request, candidate, binding, &ambiguous);
-            if (!request->budget.work)
+            int index = resolve_named_binding(request, ob->prog, candidate,
+                                              binding, &ambiguous);
+            if (!request_budget(request)->work)
             {
                 capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
                 return;
@@ -1411,11 +1857,12 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             if (index >= 0) continue;
             code = ambiguous ? "HANDLE_DECLARATION_AMBIGUOUS" : "HANDLE_DECLARATION_REMOVED";
 #ifdef USE_PYTHON
-            if (python_program_has_named_binding(ob, binding, &request->budget.work))
+            if (python_program_has_named_binding(ob, binding,
+                                                 &request_budget(request)->work))
                 capture_diagnostic(capture, ob, code,
                     ambiguous ? "Retained Python declaration has ambiguous candidate slots."
-                              : "Retained Python declaration is missing from the candidate.", binding);
-            if (!request->budget.work)
+                              : "Retained Python declaration is missing from the candidate.", binding, NULL);
+            if (!request_budget(request)->work)
             {
                 capture->limit = "RUNTIME_DEPENDENCY_LIMIT";
                 return;
@@ -1430,7 +1877,7 @@ capture_object_diagnostics(diagnostic_capture_t *capture, object_t *ob, int phas
             if (native)
                 capture_diagnostic(capture, ob, code,
                     ambiguous ? "Retained named closure declaration has ambiguous candidate slots."
-                              : "Retained named closure declaration is missing from the candidate.", binding);
+                              : "Retained named closure declaration is missing from the candidate.", binding, NULL);
         }
     }
 }
@@ -1490,7 +1937,9 @@ describe_runtime(program_update_request_t *request)
     svalue_t *root = &request->roots[UPDATE_RUNTIME_DIAGNOSTICS];
     finish_capture(request, &capture);
     if (capture.limit || !capture.count) return;
-    if (capture.count > (request->budget.bytes - (request->budget.bytes != 0)) / UPDATE_DIAGNOSTIC_BYTES)
+    if (capture.count > (request_budget(request)->bytes
+                         - (request_budget(request)->bytes != 0))
+                        / UPDATE_DIAGNOSTIC_BYTES)
     {
         incomplete_evidence(request, "REPORT_SIZE_LIMIT", "Diagnostic storage limit exceeded; evidence is incomplete.");
         return;
@@ -1520,7 +1969,10 @@ describe_runtime(program_update_request_t *request)
         if (row->key_size)
         {
             put_c_string(report_field(map, "kind"), row->variable ? "variable" : "function");
-            program_schema_named_report(map, row->key, row->key_size);
+            if (row->shadow_function)
+                put_c_string(report_field(map, "name"), row->key);
+            else
+                program_schema_named_report(map, row->key, row->key_size);
         }
         request->num_runtime++;
         PIPELINE_TEST_STEP(request, "rooted instance diagnostic", MY_TRUE);
@@ -1541,13 +1993,14 @@ allocate_variables (program_update_request_t *request, object_t *object,
     size_t count = candidate->num_variables;
     size_t old_count = object->prog->num_variables;
 
-    if (count > request->budget.slots || old_count > request->budget.slots - count
+    if (count > request_budget(request)->slots
+     || old_count > request_budget(request)->slots - count
      || count > SSIZE_MAX / sizeof(svalue_t) || old_count > SSIZE_MAX / sizeof(svalue_t))
         request_error(request, "VARIABLE_STORAGE_LIMIT", "migration variable slot limit exceeded.");
-    if (count > request->budget.work)
+    if (count > request_budget(request)->work)
         errorf("update_blueprint(): variable initialization work limit exceeded.\n");
-    request->budget.work -= count;
-    request->budget.slots -= count + old_count;
+    request_budget(request)->work -= count;
+    request_budget(request)->slots -= count + old_count;
     request_bytes(request, sizeof(*stage));
     request_bytes(request, count * sizeof(svalue_t));
     request_bytes(request, old_count * sizeof(svalue_t));
@@ -1624,13 +2077,14 @@ prepare_variables (program_update_request_t *request)
 
     if (request->source_from_path)
         program_schema_prepare_variables(source->prog, candidate, variable_schema(request, source->prog),
-            source->variables, blueprint->values, NULL, MY_TRUE, &request->budget);
+            source->variables, blueprint->values, NULL, MY_TRUE,
+            request_budget(request));
     else
         for (size_t i = 0; i < blueprint->num_values; i++)
         {
-            if (!request->budget.work)
+            if (!request_budget(request)->work)
                 errorf("update_blueprint(): blueprint capture work limit exceeded.\n");
-            request->budget.work--;
+            request_budget(request)->work--;
             assign_update_svalue_no_free(blueprint->values + i, source->variables + i);
             MIGRATION_TEST_STEP();
         }
@@ -1644,25 +2098,26 @@ prepare_variables (program_update_request_t *request)
             object = targets->item[index].type == T_OBJECT ? targets->item[index].u.ob : NULL;
             index++;
         }
-        if (!request->budget.work)
+        if (!request_budget(request)->work)
             errorf("update_blueprint(): migration selection work limit exceeded.\n");
-        request->budget.work--;
+        request_budget(request)->work--;
         if (!object || object->flags & O_DESTRUCTED || !(object->flags & O_CLONE)
          || object->prog == candidate
          || (!targets && !same_family(object, request->roots[UPDATE_ORIGIN].u.str)))
             continue;
         stage = allocate_variables(request, object, candidate, MY_FALSE);
         program_schema_prepare_variables(object->prog, candidate, variable_schema(request, object->prog),
-            object->variables, stage->values, blueprint->values, MY_FALSE, &request->budget);
+            object->variables, stage->values, blueprint->values, MY_FALSE,
+            request_budget(request));
     }
     validate_source(request, MY_TRUE);
     validate_targets(request, MY_FALSE);
     if (!request->source_from_path)
         for (size_t i = 0; i < blueprint->num_values; i++)
         {
-            if (!request->budget.work)
+            if (!request_budget(request)->work)
                 errorf("update_blueprint(): blueprint validation work limit exceeded.\n");
-            request->budget.work--;
+            request_budget(request)->work--;
             if (!same_variable_value(blueprint->values + i, source->variables + i))
                 request_error(request, "SOURCE_CHANGED", "loaded blueprint values changed during preparation.");
         }
@@ -1687,9 +2142,9 @@ prepare_named_bindings (program_update_request_t *request)
         if (stage->snapshot) continue;
         for (named_binding_t *binding = ob->named_bindings; binding; binding = binding->next)
         {
-            if (!request->budget.work)
+            if (!request_budget(request)->work)
                 errorf("update_blueprint(): named binding scan limit exceeded.\n");
-            request->budget.work--;
+            request_budget(request)->work--;
             count++;
         }
         if (!count) continue;
@@ -1701,8 +2156,9 @@ prepare_named_bindings (program_update_request_t *request)
         for (named_binding_t *binding = ob->named_bindings; binding; binding = binding->next)
         {
             Bool ambiguous;
-            int index = resolve_named_binding(request, candidate, binding, &ambiguous);
-            if (!request->budget.work)
+            int index = resolve_named_binding(request, stage->old_program,
+                                              candidate, binding, &ambiguous);
+            if (!request_budget(request)->work)
                 request_error(request, "RUNTIME_DEPENDENCY_LIMIT", "named resolution work limit exceeded.");
             if (stage->num_bindings == count)
                 request_error(request, "REPORT_SIZE_LIMIT", "named binding population grew beyond reserved storage.");
@@ -1871,7 +2327,11 @@ commit_variables (program_update_request_t *request)
         ob->prog = candidate;
         ob->variables = stage->values;
         for (size_t i = 0; i < stage->num_bindings; i++)
+        {
             stage->bindings[i].binding->index = stage->bindings[i].index;
+            if (request->loaded_parents)
+                stage->bindings[i].binding->translated = MY_TRUE;
+        }
         if (!ob->next_named_rank) ob->next_named_rank = (p_uint)USHRT_MAX + 1;
         stage->values = old_values;
         stage->num_values = old_count;
@@ -1881,6 +2341,32 @@ commit_variables (program_update_request_t *request)
         tot_alloc_object_size += ((long)candidate->num_variables - (long)old_count) * (long)sizeof(svalue_t);
         if (ob->flags & O_CLONE) request->updated++;
         else request->blueprint_updated = MY_TRUE;
+    }
+    for (program_update_variables_t *stage = request->variables; stage; stage = stage->next)
+    {
+        object_t *ob, *base;
+
+        if (stage->snapshot)
+            continue;
+        ob = stage->object.u.ob;
+        if (ob->flags & O_SHADOW)
+        {
+            int lowest = lowest_shadow_cohort_member(request, ob, NULL, &base);
+
+            assert(lowest >= 0);
+            if (!lowest)
+                continue;
+            ob = base;
+        }
+        for (;;)
+        {
+            interactive_t *ip;
+            if (O_SET_INTERACTIVE(ip, ob))
+                ip->catch_tell_activ = MY_TRUE;
+            if (!(ob->flags & O_SHADOW)
+             || !(ob = O_GET_SHADOW(ob)->shadowed_by))
+                break;
+        }
     }
     /* Freeze the outcome before any old value can run a finalizer. The family
      * remains reserved until busy is cleared after all retirement is done.
@@ -1892,6 +2378,461 @@ commit_variables (program_update_request_t *request)
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
 #include "../test/t-blueprint-migration/native.inc"
 #endif
+
+static void
+check_options (svalue_t *option, Bool *loaded_parents, Bool *cascade)
+
+/* Validate the options mapping and return its two bounded flags. */
+
+{
+    svalue_t *value;
+    size_t known = 0;
+    *loaded_parents = MY_FALSE;
+    *cascade = MY_FALSE;
+
+    if (!MAP_SIZE(option->u.map))
+        return;
+    if (option->u.map->num_values != 1)
+        errorf("update_blueprint(): options mapping must have one value per key.\n");
+    push_c_string(inter_sp, "loaded_parents");
+    value = get_map_value(option->u.map, inter_sp);
+    pop_stack();
+    if (value != &const0)
+    {
+        known++;
+        if (value->type != T_NUMBER
+         || (value->u.number != 0 && value->u.number != 1))
+            errorf("update_blueprint(): loaded_parents option must be zero or one.\n");
+        *loaded_parents = value->u.number != 0;
+    }
+    push_c_string(inter_sp, "cascade");
+    value = get_map_value(option->u.map, inter_sp);
+    pop_stack();
+    if (value != &const0)
+    {
+        known++;
+        if (value->type != T_NUMBER
+         || (value->u.number != 0 && value->u.number != 1))
+            errorf("update_blueprint(): cascade option must be zero or one.\n");
+        *cascade = value->u.number != 0;
+    }
+    if (MAP_SIZE(option->u.map) != known)
+        errorf("update_blueprint(): unknown option.\n");
+    if (*cascade)
+        *loaded_parents = MY_TRUE;
+} /* check_options() */
+
+static void
+initialize_request (program_update_request_t *request)
+
+/* Initialize limits and roots shared by admitted and internal steps. */
+
+{
+    size_t i;
+
+    *request = (program_update_request_t){0};
+    for (i = 0; i < UPDATE_NUM_ROOTS; i++)
+        put_number(&request->roots[i], 0);
+    request->target_limit = BLUEPRINT_UPDATE_MAX_TARGETS;
+    request->scan_limit = BLUEPRINT_UPDATE_MAX_SCAN_OBJECTS;
+    request->budget = (schema_budget_t){ BLUEPRINT_UPDATE_MAX_BYTES,
+                                         SCHEMA_MAX_WORK,
+                                         BLUEPRINT_UPDATE_MAX_VARIABLE_SLOTS };
+#if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
+    request->pipeline_countdown = -1;
+#endif
+    request_failure(request, "PREPARATION_PENDING",
+                    "Blueprint preparation has not completed.");
+} /* initialize_request() */
+
+static void
+cascade_scan_charge (program_update_request_t *request, size_t *used)
+
+/* Charge one object or inherit-table entry to the scan and work bounds. */
+
+{
+    if ((*used)++ == request->scan_limit)
+        request_error(request, "SELECTION_SCAN_LIMIT",
+                      "cascade discovery scan limit exceeded.");
+    if (!request_budget(request)->work)
+        request_error(request, "RUNTIME_DEPENDENCY_LIMIT",
+                      "cascade discovery work limit exceeded.");
+    request_budget(request)->work--;
+} /* cascade_scan_charge() */
+
+static void remember_cascade_program(program_update_request_t *,
+                                     cascade_scan_t *, program_t *);
+
+static void
+walk_cascade_programs (program_update_request_t *request,
+                       cascade_scan_t *scan,
+                       struct pointer_table *examined,
+                       program_t *program, size_t *used)
+
+/* Remember every program reachable through direct inherits. The seen table
+ * keeps clones, diamonds and inheritance cycles from repeating graph work.
+ */
+
+{
+    size_t i;
+
+    if (lookup_pointer(examined, program))
+        return;
+    cascade_scan_bytes(request, 128);
+    find_add_pointer(examined, program, MY_TRUE);
+    for (i = 0; i < program->num_inherited; i++)
+    {
+        inherit_t *inherit = program->inherit + i;
+
+        cascade_scan_charge(request, used);
+        if (inherit->inherit_depth != 1
+         || inherit->inherit_type == INHERIT_TYPE_EXTRA)
+            continue;
+        walk_cascade_programs(request, scan, examined, inherit->prog, used);
+    }
+    remember_cascade_program(request, scan, program);
+} /* walk_cascade_programs() */
+
+static const char *
+cascade_program_name (program_t *program)
+
+/* Return the request-mode canonical spelling for <program>'s family. */
+
+{
+    const char *program_name = get_txt(program->name);
+    const char *canonical = make_name_sane(program_name, !compat_mode, false);
+
+    return canonical ? canonical : program_name;
+} /* cascade_program_name() */
+
+static cascade_family_t *
+add_cascade_family (program_update_request_t *request, program_t *program,
+                    unsigned int distance)
+
+/* Add one canonical program family to the bounded current scan. */
+
+{
+    cascade_scan_t *scan = request->cascade_scan;
+    cascade_family_t *family;
+    vector_t *names = request->roots[UPDATE_CASCADE_SCAN].u.vec;
+    const char *canonical = cascade_program_name(program);
+    string_t *name;
+
+    if (scan->count == BLUEPRINT_UPDATE_MAX_CASCADE_PROGRAMS)
+        request_error(request, "CASCADE_PROGRAM_LIMIT",
+                      "cascade program limit exceeded.");
+    cascade_scan_bytes(request, strlen(canonical));
+    name = new_mstring(canonical, program->name->info.unicode);
+    if (!name)
+        outofmemory("cascade program name");
+    put_string(names->item + scan->count, name);
+    family = scan->family + scan->count++;
+    family->name = name;
+    family->blueprint = NULL;
+    family->distance = distance;
+    family->distance_state = 0;
+    return family;
+} /* add_cascade_family() */
+
+static int
+find_cascade_family (cascade_scan_t *scan, program_t *program)
+
+/* Return the family index for <program>'s canonical name, or -1. */
+
+{
+    const char *canonical = cascade_program_name(program);
+    size_t i;
+
+    for (i = 0; i < scan->count; i++)
+        if (!strcmp(get_txt(scan->family[i].name), canonical))
+            return i;
+    return -1;
+} /* find_cascade_family() */
+
+static void
+remember_cascade_program (program_update_request_t *request,
+                          cascade_scan_t *scan, program_t *program)
+
+/* Retain one borrowed program for fixed-point name closure during this scan. */
+
+{
+    cascade_program_chunk_t *chunk = scan->programs_tail;
+
+    if (!chunk || chunk->count == CASCADE_SCAN_CHUNK_SIZE)
+    {
+        cascade_scan_bytes(request, sizeof(*chunk));
+        chunk = xalloc(sizeof(*chunk));
+        if (!chunk)
+            outofmem(sizeof(*chunk), "cascade discovery program list");
+        chunk->next = NULL;
+        chunk->count = 0;
+        if (scan->programs_tail)
+            scan->programs_tail->next = chunk;
+        else
+            scan->programs = chunk;
+        scan->programs_tail = chunk;
+    }
+    chunk->item[chunk->count++] = program;
+} /* remember_cascade_program() */
+
+static void
+remember_cascade_object (program_update_request_t *request,
+                         cascade_scan_t *scan, object_t *object)
+
+/* Retain one borrowed object for validation after family closure. */
+
+{
+    cascade_object_chunk_t *chunk = scan->objects;
+
+    if (!chunk || chunk->count == CASCADE_SCAN_CHUNK_SIZE)
+    {
+        cascade_scan_bytes(request, sizeof(*chunk));
+        chunk = xalloc(sizeof(*chunk));
+        if (!chunk)
+            outofmem(sizeof(*chunk), "cascade discovery object list");
+        chunk->next = scan->objects;
+        chunk->count = 0;
+        scan->objects = chunk;
+    }
+    chunk->item[chunk->count++] = object;
+} /* remember_cascade_object() */
+
+static void
+close_cascade_families (program_update_request_t *request,
+                        cascade_scan_t *scan, size_t *used)
+
+/* Extend the root closure by canonical direct-inherit family names. */
+
+{
+    Bool changed;
+
+    do
+    {
+        cascade_program_chunk_t *chunk;
+
+        changed = MY_FALSE;
+        for (chunk = scan->programs; chunk; chunk = chunk->next)
+        {
+            size_t i;
+
+            for (i = 0; i < chunk->count; i++)
+            {
+                program_t *program = chunk->item[i];
+                unsigned int distance = 0;
+                Bool dependent = MY_FALSE;
+                size_t j;
+
+                if (find_cascade_family(scan, program) >= 0)
+                    continue;
+                for (j = 0; j < program->num_inherited; j++)
+                {
+                    inherit_t *inherit = program->inherit + j;
+                    int parent;
+
+                    cascade_scan_charge(request, used);
+                    if (inherit->inherit_depth != 1
+                     || inherit->inherit_type == INHERIT_TYPE_EXTRA)
+                        continue;
+                    parent = find_cascade_family(scan, inherit->prog);
+                    if (parent < 0)
+                        continue;
+                    dependent = MY_TRUE;
+                    if (scan->family[parent].distance + 1 > distance)
+                        distance = scan->family[parent].distance + 1;
+                }
+                if (dependent)
+                {
+                    add_cascade_family(request, program, distance);
+                    changed = MY_TRUE;
+                }
+            }
+        }
+    }
+    while (changed);
+} /* close_cascade_families() */
+
+static unsigned int
+cascade_family_distance (program_update_request_t *request,
+                         cascade_scan_t *scan, size_t index, size_t *used)
+
+/* Compute the longest parents-first distance over the discovered families.
+ * Memoization bounds diamonds to one direct-edge scan per family.
+ */
+
+{
+    cascade_family_t *family = scan->family + index;
+    program_t *program;
+    unsigned int distance = family->distance;
+    size_t i;
+
+    if (mstreq(family->name, request->roots[UPDATE_ORIGIN].u.str))
+    {
+        family->distance = 0;
+        family->distance_state = 2;
+        return 0;
+    }
+    if (family->distance_state)
+        return family->distance;
+    program = family->blueprint->prog;
+    family->distance_state = 1;
+    for (i = 0; i < program->num_inherited; i++)
+    {
+        inherit_t *inherit = program->inherit + i;
+        int parent;
+        unsigned int parent_distance;
+
+        cascade_scan_charge(request, used);
+        if (inherit->inherit_depth != 1
+         || inherit->inherit_type == INHERIT_TYPE_EXTRA)
+            continue;
+        parent = find_cascade_family(scan, inherit->prog);
+        if (parent < 0)
+            continue;
+        parent_distance = cascade_family_distance(request, scan, parent, used);
+        if (parent_distance + 1 > distance)
+            distance = parent_distance + 1;
+    }
+    family->distance = distance;
+    family->distance_state = 2;
+    return distance;
+} /* cascade_family_distance() */
+
+static int
+compare_cascade_name_values (const void *left, const void *right)
+
+/* Order approval-name svalues lexicographically. */
+
+{
+    const svalue_t *a = left, *b = right;
+    return strcmp(get_txt(a->u.str), get_txt(b->u.str));
+} /* compare_cascade_name_values() */
+
+static int
+compare_cascade_families (const void *left, const void *right)
+
+/* Order families parents first, then lexicographically at equal distance. */
+
+{
+    const cascade_family_t *a = left, *b = right;
+
+    if (a->distance < b->distance) return -1;
+    if (a->distance > b->distance) return 1;
+    return strcmp(get_txt(a->name), get_txt(b->name));
+} /* compare_cascade_families() */
+
+static cascade_scan_t *
+discover_cascade (program_update_request_t *request)
+
+/* Discover the loaded root closure in one object-list walk. Memoized inherit
+ * table walks identify pointer-connected families, then canonical direct
+ * parent names close over generations. Lightweight objects have no object-list
+ * entry and remain untouched.
+ */
+
+{
+    cascade_scan_t *scan;
+    object_t *object;
+    struct pointer_table *examined;
+    size_t capacity = BLUEPRINT_UPDATE_MAX_CASCADE_PROGRAMS;
+    size_t bytes, names_bytes, scanned = 0, i;
+
+    bytes = sizeof(*scan) + capacity * sizeof(*scan->family);
+    names_bytes = sizeof(vector_t) + capacity * sizeof(svalue_t);
+    cascade_scan_bytes(request, names_bytes);
+    free_svalue(&request->roots[UPDATE_CASCADE_SCAN]);
+    put_array(&request->roots[UPDATE_CASCADE_SCAN], allocate_array(capacity));
+    cascade_scan_bytes(request, bytes);
+    scan = xalloc(bytes);
+    if (!scan)
+        outofmem(bytes, "cascade discovery");
+    scan->count = 0;
+    scan->programs = NULL;
+    scan->programs_tail = NULL;
+    scan->objects = NULL;
+    request->cascade_scan = scan;
+    add_cascade_family(request, request->source_program, 0);
+    cascade_scan_bytes(request, pointer_table_bytes(0));
+    examined = push_new_pointer_table();
+    if (!examined)
+        outofmemory("cascade discovery program table");
+    for (object = obj_list; object; object = object->next_all)
+    {
+        cascade_scan_charge(request, &scanned);
+        if (object->flags & O_DESTRUCTED)
+            continue;
+        if (O_PROG_SWAPPED(object)
+         && (SWAP_TEST_FAIL(request, 1) || load_ob_from_swap(object) < 0))
+            object_error(request, object, "SWAP_FAILED",
+                         "cannot unswap object during cascade discovery.");
+        walk_cascade_programs(request, scan, examined, object->prog,
+                              &scanned);
+        remember_cascade_object(request, scan, object);
+    }
+    close_cascade_families(request, scan, &scanned);
+    {
+        cascade_object_chunk_t *chunk;
+
+        for (chunk = scan->objects; chunk; chunk = chunk->next)
+            for (i = 0; i < chunk->count; i++)
+            {
+                object_t *dependent = chunk->item[i];
+
+                if (find_cascade_family(scan, dependent->prog) >= 0)
+                    validate_object(dependent, dependent->load_name,
+                                    !(dependent->flags & O_CLONE), MY_TRUE,
+                                    request, &scanned);
+            }
+    }
+    for (i = 0; i < scan->count; i++)
+    {
+        cascade_family_t *family = scan->family + i;
+        object_t *blueprint = find_object(family->name);
+
+        if (!blueprint)
+            request_error(request, "DEPENDENT_BLUEPRINT_MISSING",
+                          "cascade dependent has no loaded blueprint.");
+        validate_object(blueprint, family->name, MY_TRUE, MY_TRUE, request,
+                        &scanned);
+        family->blueprint = blueprint;
+    }
+    for (i = 0; i < scan->count; i++)
+        cascade_family_distance(request, scan, i, &scanned);
+    pop_stack(); /* Examined program table; rooted names remain in the request. */
+    return scan;
+} /* discover_cascade() */
+
+static vector_t *
+cascade_program_names (cascade_scan_t *scan)
+
+/* Return a sorted, independently owned approval name vector. */
+
+{
+    vector_t *names = allocate_array(scan->count);
+    size_t i;
+
+    for (i = 0; i < scan->count; i++)
+        put_ref_string(names->item + i, scan->family[i].name);
+    qsort(names->item, VEC_SIZE(names), sizeof(*names->item),
+          compare_cascade_name_values);
+    return names;
+} /* cascade_program_names() */
+
+static vector_t *
+cascade_program_order (cascade_scan_t *scan)
+
+/* Return the independently owned parents-first execution name vector. */
+
+{
+    vector_t *names;
+    size_t i;
+
+    qsort(scan->family, scan->count, sizeof(*scan->family),
+          compare_cascade_families);
+    names = allocate_array(scan->count);
+    for (i = 0; i < scan->count; i++)
+        put_ref_string(names->item + i, scan->family[i].name);
+    return names;
+} /* cascade_program_order() */
 
 static void
 validate_capacity (program_update_request_t *self)
@@ -1907,25 +2848,159 @@ validate_capacity (program_update_request_t *self)
     size_t inflight = 0, owned = 0;
     for (request = requests; request; request = request->next)
     {
+        size_t i, j;
+        vector_t *left, *right;
+
+        if (request->cascade_parent)
+            continue;
         if ((request->terminal && !request->busy) || request == self)
             continue;
         inflight++;
         if (request->owner == self->owner)
             owned++;
-        if (request->roots[UPDATE_ORIGIN].type == T_STRING
-         && mstreq(request->roots[UPDATE_ORIGIN].u.str,
-                   self->roots[UPDATE_ORIGIN].u.str))
-            errorf("update_blueprint(): family already has a pending request.\n");
+        left = self->roots[UPDATE_CASCADE_PROGRAMS].type == T_POINTER
+               ? self->roots[UPDATE_CASCADE_PROGRAMS].u.vec : NULL;
+        right = request->roots[UPDATE_CASCADE_PROGRAMS].type == T_POINTER
+                ? request->roots[UPDATE_CASCADE_PROGRAMS].u.vec : NULL;
+        if ((!left && self->roots[UPDATE_ORIGIN].type != T_STRING)
+         || (!right && request->roots[UPDATE_ORIGIN].type != T_STRING))
+            continue;
+        for (i = 0; i < (left ? VEC_SIZE(left) : 1); i++)
+        {
+            string_t *left_name = left ? left->item[i].u.str
+                                       : self->roots[UPDATE_ORIGIN].u.str;
+
+            for (j = 0; j < (right ? VEC_SIZE(right) : 1); j++)
+            {
+                string_t *right_name = right ? right->item[j].u.str
+                                             : request->roots[UPDATE_ORIGIN].u.str;
+
+                if (mstreq(left_name, right_name))
+                    errorf("update_blueprint(): family already has a pending request.\n");
+            }
+        }
     }
     if (inflight >= BLUEPRINT_UPDATE_MAX_INFLIGHT || owned >= BLUEPRINT_UPDATE_MAX_OWNER)
         errorf("update_blueprint(): pending request limit exceeded.\n");
 } /* validate_capacity() */
 
+static program_update_request_t *
+new_cascade_step (program_update_request_t *parent,
+                  cascade_family_t *family,
+                  program_update_request_t **link)
+
+/* Create one globally rooted internal single-family request. */
+
+{
+    program_update_request_t *step = xalloc(sizeof(*step));
+    size_t bytes;
+
+    if (!step)
+        outofmem(sizeof(*step), "cascade step");
+    initialize_request(step);
+    step->cascade_parent = parent;
+    step->owner = parent->owner;
+    step->source_from_path = MY_TRUE;
+    step->loaded_parents = MY_TRUE;
+    put_ref_string(&step->roots[UPDATE_ORIGIN], family->name);
+    put_ref_object(&step->roots[UPDATE_SOURCE], family->blueprint,
+                   "blueprint cascade step");
+    step->source_program = family->blueprint->prog;
+    reference_prog(step->source_program, "blueprint cascade step");
+    bytes = sizeof(*step) + step->source_program->total_size
+            + mstrsize(family->name) + 16384;
+    /* Steps precede their root in requests, so saved next remains valid when freeing both. */
+    step->next = requests;
+    requests = step;
+    *link = step;
+    request_bytes(parent, bytes);
+    return step;
+} /* new_cascade_step() */
+
+static void
+prepare_cascade_steps (program_update_request_t *request)
+
+/* Rediscover the approved set before the first compile, then create the
+ * parents-first internal requests. Any mismatch fails the root step before
+ * a family is changed.
+ */
+
+{
+    cascade_scan_t *scan;
+    vector_t *approved = request->roots[UPDATE_CASCADE_PROGRAMS].u.vec;
+    program_update_request_t **tail = &request->cascade_next;
+    size_t i, j;
+
+    scan = discover_cascade(request);
+    if (scan->count != VEC_SIZE(approved))
+        request_error(request, "CASCADE_CHANGED",
+                      "cascade program set changed after approval.");
+    for (i = 0; i < scan->count; i++)
+    {
+        for (j = 0; j < VEC_SIZE(approved); j++)
+            if (mstreq(scan->family[i].name, approved->item[j].u.str))
+                break;
+        if (j == VEC_SIZE(approved))
+            request_error(request, "CASCADE_CHANGED",
+                          "cascade program set changed after approval.");
+    }
+    {
+        vector_t *order;
+
+        request_bytes(request, sizeof(vector_t)
+                               + scan->count * sizeof(svalue_t));
+        order = cascade_program_order(scan);
+        release_cascade_vector(request, UPDATE_CASCADE_ORDER);
+        put_array(&request->roots[UPDATE_CASCADE_ORDER], order);
+    }
+    for (i = 0; i < scan->count; i++)
+    {
+        if (mstreq(scan->family[i].name,
+                   request->roots[UPDATE_ORIGIN].u.str))
+            continue;
+        program_update_request_t *step = new_cascade_step(request,
+                                                          scan->family + i,
+                                                          tail);
+        tail = &step->cascade_next;
+    }
+    release_cascade_scan(request);
+} /* prepare_cascade_steps() */
+
+static void
+validate_cascade_candidate_order (program_update_request_t *request)
+
+/* Refuse a candidate which introduces a dependency on a family whose step
+ * has not run yet. The compiled inherit table also covers indirect parents.
+ */
+
+{
+    size_t i;
+
+    if ((!request->cascade && !request->cascade_parent)
+     || !request->cascade_next)
+        return;
+    for (i = 0; i < request->candidate->num_inherited; i++)
+    {
+        inherit_t *inherit = request->candidate->inherit + i;
+        program_update_request_t *later;
+        const char *name;
+
+        if (inherit->inherit_type == INHERIT_TYPE_EXTRA)
+            continue;
+        name = cascade_program_name(inherit->prog);
+        for (later = request->cascade_next; later; later = later->cascade_next)
+            if (!strcmp(name, get_txt(later->roots[UPDATE_ORIGIN].u.str)))
+                request_error(request, "CASCADE_ORDER_CHANGED",
+                              "candidate inherits a cascade family which has not been updated.");
+    }
+} /* validate_cascade_candidate_order() */
+
 svalue_t *
 v_update_blueprint (svalue_t *sp, int num_arg)
 
 /* LPC efun: int update_blueprint(string|object source,
- *                                void|int|object* targets)
+ *                                void|int|object* targets,
+ *                                void|mapping options)
  *
  * Queue a deferred request using an already loaded ordinary blueprint.
  * String sources resolve an existing canonical identity; object sources
@@ -1950,6 +3025,7 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     object_t *source;
     vector_t *selection;
     size_t i, unique = 0;
+    Bool loaded_parents = MY_FALSE, cascade = MY_FALSE;
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     int pipeline_countdown = -1;
 #endif
@@ -1967,12 +3043,20 @@ v_update_blueprint (svalue_t *sp, int num_arg)
         errorf("update_blueprint(): caller has been destructed.\n");
     if (last_id == PINT_MAX)
         errorf("update_blueprint(): request identifiers exhausted.\n");
-    if (num_arg == 2 && arg[1].type == T_NUMBER && arg[1].u.number)
+    if (num_arg == 3)
+    {
+        if (arg->type != T_STRING)
+            errorf("update_blueprint(): options require a string source.\n");
+        check_options(&arg[2], &loaded_parents, &cascade);
+    }
+    if (cascade && (arg[1].type != T_NUMBER || arg[1].u.number != 0))
+        errorf("update_blueprint(): cascade targets must be zero.\n");
+    if (num_arg >= 2 && arg[1].type == T_NUMBER && arg[1].u.number)
         errorf("update_blueprint(): selection must be zero or an object array.\n");
     source = arg->type == T_OBJECT ? arg->u.ob : find_object(arg->u.str);
     if (!source)
         errorf("update_blueprint(): source blueprint is not loaded.\n");
-    validate_object(source, source->load_name, MY_TRUE, MY_TRUE, NULL);
+    validate_object(source, source->load_name, MY_TRUE, MY_TRUE, NULL, NULL);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     if (!strcmp(get_txt(source->load_name), "/fault_target"))
         pipeline_countdown = migration_pipeline_read();
@@ -1982,17 +3066,11 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     request = xalloc(sizeof(*request));
     if (!request)
         outofmem(sizeof(*request), "blueprint update request");
-    *request = (program_update_request_t){0};
+    initialize_request(request);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     request->pipeline_countdown = pipeline_countdown > 0 ? pipeline_countdown - 1 : -1;
     request->pipeline_steps = 1;
 #endif
-    for (i = 0; i < UPDATE_NUM_ROOTS; i++)
-        put_number(&request->roots[i], 0);
-    request->target_limit = BLUEPRINT_UPDATE_MAX_TARGETS;
-    request->scan_limit = BLUEPRINT_UPDATE_MAX_SCAN_OBJECTS;
-    request->budget = (schema_budget_t){ BLUEPRINT_UPDATE_MAX_BYTES,
-                                         SCHEMA_MAX_WORK, BLUEPRINT_UPDATE_MAX_VARIABLE_SLOTS };
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     {
         FILE *input = fopen("requests-limits", "r");
@@ -2011,13 +3089,12 @@ v_update_blueprint (svalue_t *sp, int num_arg)
              * without requiring a million test wrappers. Existing two-field
              * admission-limit fixtures retain their original behavior.
              */
-            if (fields == 3 && work && work <= request->budget.work)
-                request->budget.work = work;
+            if (fields == 3 && work && work <= request_budget(request)->work)
+                request_budget(request)->work = work;
             fclose(input);
         }
     }
 #endif
-    request_failure(request, "PREPARATION_PENDING", "Blueprint preparation has not completed.");
     request->busy = MY_TRUE;
     request->owner = get_current_object();
     request->owner_next = request->owner->program_updates;
@@ -2031,7 +3108,9 @@ v_update_blueprint (svalue_t *sp, int num_arg)
     reference_prog(source->prog, "blueprint update");
     PIPELINE_TEST_STEP(request, "captured source and program", MY_FALSE);
     request->source_from_path = arg->type == T_STRING;
-    request->explicit_selection = num_arg == 2 && arg[1].type == T_POINTER;
+    request->loaded_parents = loaded_parents;
+    request->cascade = cascade;
+    request->explicit_selection = num_arg >= 2 && arg[1].type == T_POINTER;
     request_bytes(request, sizeof(*request) + request->source_program->total_size
                            + mstrsize(source->load_name) + 16384);
     if (request->explicit_selection)
@@ -2063,7 +3142,8 @@ v_update_blueprint (svalue_t *sp, int num_arg)
             request_bytes(request, 128); /* Pointer table record and bucket allowance. */
             PIPELINE_TEST_STEP(request, "selection identity allocation", MY_FALSE);
             find_add_pointer(identities, target, MY_TRUE);
-            validate_object(target, source->load_name, MY_FALSE, MY_TRUE, request);
+            validate_object(target, source->load_name, MY_FALSE, MY_TRUE,
+                            request, NULL);
             if (!(target->flags & O_CLONE))
                 continue;
             if (unique == request->target_limit)
@@ -2077,10 +3157,41 @@ v_update_blueprint (svalue_t *sp, int num_arg)
         free_svalue(&request->roots[UPDATE_TARGETS]);
         put_array(&request->roots[UPDATE_TARGETS], selection);
     }
+    if (request->cascade)
+    {
+        cascade_scan_t *scan = discover_cascade(request);
+        vector_t *order;
+        size_t vector_bytes = sizeof(vector_t)
+                              + scan->count * sizeof(svalue_t);
+
+        request_bytes(request, vector_bytes);
+        put_array(&request->roots[UPDATE_CASCADE_PROGRAMS],
+                  cascade_program_names(scan));
+        request_bytes(request, vector_bytes);
+        order = cascade_program_order(scan);
+
+        release_cascade_vector(request, UPDATE_CASCADE_ORDER);
+        put_array(&request->roots[UPDATE_CASCADE_ORDER], order);
+        release_cascade_scan(request);
+    }
     validate_capacity(request);
     if (request->explicit_selection) validate_targets(request, MY_TRUE);
-    if (!privilege_violation2(STR_UPDATE_BLUEPRINT, arg,
-                             num_arg == 2 ? &arg[1] : &const0, inter_sp))
+    if (request->cascade)
+    {
+        vector_t *programs = request->roots[UPDATE_CASCADE_PROGRAMS].u.vec;
+        Bool allowed;
+
+        push_array(inter_sp, slice_array(programs, 0, VEC_SIZE(programs) - 1));
+        allowed = privilege_violation2(STR_UPDATE_BLUEPRINT_CASCADE,
+                                       &request->roots[UPDATE_ORIGIN],
+                                       inter_sp, inter_sp);
+        pop_stack();
+        if (!allowed)
+            errorf("update_blueprint(): privilege denied.\n");
+    }
+    else if (!privilege_violation2(STR_UPDATE_BLUEPRINT, arg,
+                                   num_arg >= 2 ? &arg[1] : &const0,
+                                   inter_sp))
         errorf("update_blueprint(): privilege denied.\n");
     if (request->canceled || !request->owner
      || request->roots[UPDATE_SOURCE].type != T_OBJECT)
@@ -2258,6 +3369,151 @@ copy_report_value(svalue_t *destination, svalue_t *source, report_copy_t *contex
     }
 }
 
+static void
+build_request_report (program_update_request_t *request, svalue_t *sp,
+                      p_int public_id, Bool include_steps,
+                      report_copy_t *copy)
+
+/* Materialize one request report in the already rooted <sp> slot. */
+
+{
+    static const char *numeric_fields[] =
+    {
+        "candidate_generation", "matched", "updated", "already_current",
+        "destroyed", "blueprint_updated"
+    };
+    mapping_t *report, *error;
+    svalue_t *field;
+    size_t i;
+    /* Covers the fixed root/reason mappings, keys and scalar fields. The
+     * variable-length origin/message and outer arrays are charged separately.
+     */
+    report_copy_units(copy->budget, 1, REPORT_METADATA_BYTES);
+    report_copy_units(copy->budget,
+                      mstrsize(request->roots[UPDATE_ORIGIN].u.str), 1);
+    report_copy_units(copy->budget, sizeof(request->failure_message), 1);
+    report = REPORT_TEST_NULL(allocate_mapping(include_steps ? 14 : 13, 1));
+    if (!report)
+        outofmem(include_steps ? 14 : 13, "blueprint update report");
+    put_mapping(sp, report);
+    put_number(report_field(report, "id"), public_id);
+    put_ref_string(report_field(report, "origin"), request->roots[UPDATE_ORIGIN].u.str);
+    put_c_string(report_field(report, "selection"), request->explicit_selection ? "explicit" : "all");
+    put_c_string(report_field(report, "status"), request->committed ? "completed" : request->terminal ? "failed" : "pending");
+    for (i = 0; i < sizeof(numeric_fields) / sizeof(numeric_fields[0]); i++)
+        put_number(report_field(report, numeric_fields[i]), 0);
+    put_number(report_field(report, "candidate_generation"), request->terminal ? request->candidate_generation : 0);
+    put_number(report_field(report, "matched"), request->terminal ? request->matched : 0);
+    put_number(report_field(report, "already_current"), request->terminal ? request->already_current : 0);
+    put_number(report_field(report, "destroyed"), request->terminal ? request->destroyed : 0);
+    put_number(report_field(report, "updated"), request->updated);
+    put_number(report_field(report, "blueprint_updated"), request->blueprint_updated);
+    put_number(report_field(report, "completed_at"), request->completed_at);
+    field = report_field(report, "variable_changes");
+    if (request->terminal && request->roots[UPDATE_SCHEMAS].type == T_POINTER)
+    {
+        copy_report_value(field, &request->roots[UPDATE_SCHEMAS], copy);
+    }
+    else
+    {
+        report_test_step();
+        report_copy_units(copy->budget, 1, sizeof(vector_t));
+        put_array(field, allocate_array(0));
+    }
+    field = report_field(report, "errors");
+    report_test_step();
+    report_copy_units(copy->budget, 1, sizeof(vector_t));
+    if (request->terminal)
+        report_copy_units(copy->budget, !request->committed + request->num_diagnostics + request->num_blockers + request->num_runtime
+            + (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code)), sizeof(svalue_t));
+    put_array(field, allocate_array(request->terminal ? !request->committed + request->num_diagnostics + request->num_blockers + request->num_runtime
+            + (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code)) : 0));
+    if (request->terminal)
+    {
+        size_t offset = !request->committed;
+        if (!request->committed)
+        {
+            error = REPORT_TEST_NULL(allocate_mapping(2, 1));
+            if (!error)
+                outofmem(2, "blueprint update failure report");
+            put_mapping(&field->u.vec->item[0], error);
+            put_c_string(report_field(error, "code"), request->failure_code);
+            put_c_string(report_field(error, "message"), request->failure_message);
+            if (request->incomplete_code)
+            {
+                put_number(report_field(error, "incomplete"), 1);
+                put_c_string(report_field(error, "incomplete_code"), request->incomplete_code);
+                put_c_string(report_field(error, "incomplete_message"), request->incomplete_message);
+            }
+        }
+        for (i = 0; i < request->num_diagnostics; i++)
+            copy_report_value(&field->u.vec->item[i + offset],
+                              &request->roots[UPDATE_DIAGNOSTICS].u.vec->item[i], copy);
+        if (request->roots[UPDATE_SCHEMAS].type == T_POINTER)
+            for (size_t generation = 0; generation < VEC_SIZE(request->roots[UPDATE_SCHEMAS].u.vec); generation++)
+            {
+                mapping_t *schema = request->roots[UPDATE_SCHEMAS].u.vec->item[generation].u.map;
+                for (int role = 0; role < (request->source_from_path && generation == 0 ? 2 : 1); role++)
+                {
+                    svalue_t *blocks;
+                    push_c_string(inter_sp, role ? "blueprint_blockers" : "blockers");
+                    blocks = get_map_value(schema, inter_sp);
+                    pop_stack();
+                    for (size_t j = 0; j < VEC_SIZE(blocks->u.vec); j++)
+                        copy_report_value(&field->u.vec->item[offset + i++], &blocks->u.vec->item[j], copy);
+                }
+            }
+        for (size_t j = 0; j < request->num_runtime; j++)
+            copy_report_value(&field->u.vec->item[offset + i++],
+                              &request->roots[UPDATE_RUNTIME_DIAGNOSTICS].u.vec->item[j], copy);
+        if (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code))
+        {
+            error = REPORT_TEST_NULL(allocate_mapping(3, 1));
+            if (!error) outofmemory("blueprint diagnostic limit report");
+            put_mapping(&field->u.vec->item[offset + i], error);
+            put_c_string(report_field(error, "code"), request->incomplete_code);
+            put_c_string(report_field(error, "message"), request->incomplete_message);
+            put_number(report_field(error, "incomplete"), 1);
+        }
+    }
+    if (include_steps)
+    {
+        program_update_request_t *step = request;
+        vector_t *order = request->roots[UPDATE_CASCADE_ORDER].u.vec;
+        vector_t *steps;
+        size_t count = VEC_SIZE(order), index;
+
+        report_copy_units(copy->budget, 1, sizeof(vector_t));
+        report_copy_units(copy->budget, count, sizeof(svalue_t));
+        report_copy_units(copy->budget, count, 4096);
+        steps = allocate_array(count);
+        put_array(report_field(report, "steps"), steps);
+        for (index = 0; index < count; index++)
+        {
+            mapping_t *row = REPORT_TEST_NULL(allocate_mapping(3, 1));
+            svalue_t *result;
+
+            if (!row) outofmemory("blueprint cascade step report");
+            put_mapping(steps->item + index, row);
+            put_ref_string(report_field(row, "origin"),
+                           order->item[index].u.str);
+            put_c_string(report_field(row, "status"),
+                         !step ? (!request->terminal || request->busy
+                                  ? "pending" : "not_run")
+                         : step->cascade_not_run ? "not_run"
+                         : step->committed ? "completed"
+                         : step->terminal ? "failed" : "pending");
+            result = report_field(row, "result");
+            if (!step || step->cascade_not_run)
+                put_number(result, 0);
+            else
+                build_request_report(step, result, public_id, MY_FALSE, copy);
+            if (step)
+                step = step->cascade_next;
+        }
+    }
+} /* build_request_report() */
+
 svalue_t *
 f_update_blueprint_result (svalue_t *sp)
 
@@ -2268,7 +3524,8 @@ f_update_blueprint_result (svalue_t *sp)
  * expired, or unauthorized IDs raise an LPC error. Reports contain id,
  * origin, selection, status, candidate_generation, matched, updated,
  * already_current, destroyed, blueprint_updated, variable_changes, errors,
- * and completed_at. Pending unknowns are zero and arrays are empty.
+ * and completed_at. Pending unknowns are zero and arrays are empty. Cascade
+ * reports add ordered step results; other reports keep thirteen fields.
  *
  * Nested arrays and mappings are independently allocated. The stored
  * terminal record contains no source or target references. Replace the ID
@@ -2277,18 +3534,12 @@ f_update_blueprint_result (svalue_t *sp)
  */
 
 {
-    static const char *numeric_fields[] =
-    {
-        "candidate_generation", "matched", "updated", "already_current",
-        "destroyed", "blueprint_updated"
-    };
     program_update_request_t *request;
-    mapping_t *report, *error;
-    svalue_t *field;
-    size_t i, num_pointers = 0;
+    size_t num_pointers = 0;
     schema_budget_t budget = { BLUEPRINT_UPDATE_MAX_BYTES,
                                BLUEPRINT_UPDATE_MAX_BYTES / sizeof(svalue_t), 0 };
     report_copy_t copy = { .budget = &budget, .num_pointers = &num_pointers };
+
     inter_sp = sp;
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     if (active && active->committed)
@@ -2314,101 +3565,13 @@ f_update_blueprint_result (svalue_t *sp)
         }
     }
 #endif
-    /* Covers the fixed root/reason mappings, keys and scalar fields. The
-     * variable-length origin/message and outer arrays are charged separately.
-     */
-    report_copy_units(&budget, 1, REPORT_METADATA_BYTES);
-    report_copy_units(&budget, mstrsize(request->roots[UPDATE_ORIGIN].u.str), 1);
-    report_copy_units(&budget, sizeof(request->failure_message), 1);
     report_copy_units(&budget, 1, REPORT_POINTER_TABLE_BYTES);
     report_test_begin("requests-poll-fault");
-    report = REPORT_TEST_NULL(allocate_mapping(15, 1));
-    if (!report)
-        outofmem(15, "blueprint update report");
-    put_mapping(sp, report);
-    put_number(report_field(report, "id"), request->id);
-    put_ref_string(report_field(report, "origin"), request->roots[UPDATE_ORIGIN].u.str);
-    put_c_string(report_field(report, "selection"), request->explicit_selection ? "explicit" : "all");
-    put_c_string(report_field(report, "status"), request->committed ? "completed" : request->terminal ? "failed" : "pending");
-    for (i = 0; i < sizeof(numeric_fields) / sizeof(numeric_fields[0]); i++)
-        put_number(report_field(report, numeric_fields[i]), 0);
-    put_number(report_field(report, "candidate_generation"), request->terminal ? request->candidate_generation : 0);
-    put_number(report_field(report, "matched"), request->terminal ? request->matched : 0);
-    put_number(report_field(report, "already_current"), request->terminal ? request->already_current : 0);
-    put_number(report_field(report, "destroyed"), request->terminal ? request->destroyed : 0);
-    put_number(report_field(report, "updated"), request->updated);
-    put_number(report_field(report, "blueprint_updated"), request->blueprint_updated);
-    put_number(report_field(report, "completed_at"), request->completed_at);
     copy.pointers = REPORT_TEST_NULL(push_new_pointer_table());
     if (!copy.pointers) outofmemory("blueprint report identity table");
-    field = report_field(report, "variable_changes");
-    if (request->terminal && request->roots[UPDATE_SCHEMAS].type == T_POINTER)
-    {
-        copy_report_value(field, &request->roots[UPDATE_SCHEMAS], &copy);
-    }
-    else
-    {
-        report_test_step();
-        report_copy_units(&budget, 1, sizeof(vector_t));
-        put_array(field, allocate_array(0));
-    }
-    field = report_field(report, "errors");
-    report_test_step();
-    report_copy_units(&budget, 1, sizeof(vector_t));
-    if (request->terminal)
-        report_copy_units(&budget, !request->committed + request->num_diagnostics + request->num_blockers + request->num_runtime
-            + (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code)), sizeof(svalue_t));
-    put_array(field, allocate_array(request->terminal ? !request->committed + request->num_diagnostics + request->num_blockers + request->num_runtime
-            + (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code)) : 0));
-    if (request->terminal)
-    {
-        size_t offset = !request->committed;
-        if (!request->committed)
-        {
-            error = REPORT_TEST_NULL(allocate_mapping(2, 1));
-            if (!error)
-                outofmem(2, "blueprint update failure report");
-            put_mapping(&field->u.vec->item[0], error);
-            put_c_string(report_field(error, "code"), request->failure_code);
-            put_c_string(report_field(error, "message"), request->failure_message);
-            if (request->incomplete_code)
-            {
-                put_number(report_field(error, "incomplete"), 1);
-                put_c_string(report_field(error, "incomplete_code"), request->incomplete_code);
-                put_c_string(report_field(error, "incomplete_message"), request->incomplete_message);
-            }
-        }
-        for (i = 0; i < request->num_diagnostics; i++)
-            copy_report_value(&field->u.vec->item[i + offset],
-                              &request->roots[UPDATE_DIAGNOSTICS].u.vec->item[i], &copy);
-        if (request->roots[UPDATE_SCHEMAS].type == T_POINTER)
-            for (size_t generation = 0; generation < VEC_SIZE(request->roots[UPDATE_SCHEMAS].u.vec); generation++)
-            {
-                mapping_t *schema = request->roots[UPDATE_SCHEMAS].u.vec->item[generation].u.map;
-                for (int role = 0; role < (request->source_from_path && generation == 0 ? 2 : 1); role++)
-                {
-                    svalue_t *blocks;
-                    push_c_string(inter_sp, role ? "blueprint_blockers" : "blockers");
-                    blocks = get_map_value(schema, inter_sp);
-                    pop_stack();
-                    for (size_t j = 0; j < VEC_SIZE(blocks->u.vec); j++)
-                        copy_report_value(&field->u.vec->item[offset + i++], &blocks->u.vec->item[j], &copy);
-                }
-            }
-        for (size_t j = 0; j < request->num_runtime; j++)
-            copy_report_value(&field->u.vec->item[offset + i++],
-                              &request->roots[UPDATE_RUNTIME_DIAGNOSTICS].u.vec->item[j], &copy);
-        if (request->incomplete_code && strcmp(request->failure_code, request->incomplete_code))
-        {
-            error = REPORT_TEST_NULL(allocate_mapping(3, 1));
-            if (!error) outofmemory("blueprint diagnostic limit report");
-            put_mapping(&field->u.vec->item[offset + i], error);
-            put_c_string(report_field(error, "code"), request->incomplete_code);
-            put_c_string(report_field(error, "message"), request->incomplete_message);
-            put_number(report_field(error, "incomplete"), 1);
-        }
-    }
-    pop_stack(); /* Pointer table handler; report remains at sp. */
+    put_number(sp, 0);
+    build_request_report(request, sp, request->id, request->cascade, &copy);
+    pop_stack();
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
     report_test_countdown = -1;
 #endif
@@ -2693,6 +3856,7 @@ program_update_process (void)
              * Error-stack cleanup owns only native materialization scratch.
              */
             release_variables(active);
+            release_cascade_scan(active);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
             default_test_active = default_test_literal = MY_FALSE;
             report_test_countdown = -1;
@@ -2748,8 +3912,9 @@ program_update_process (void)
                 unsigned long bytes;
                 if (input)
                 {
-                    if (fscanf(input, "%lu", &bytes) == 1 && bytes < active->budget.bytes)
-                        active->budget.bytes = bytes;
+                    if (fscanf(input, "%lu", &bytes) == 1
+                     && bytes < request_budget(active)->bytes)
+                        request_budget(active)->bytes = bytes;
                     fclose(input);
                 }
             }
@@ -2760,6 +3925,8 @@ program_update_process (void)
              * rejecting it here would lose the surviving selection counts.
              */
             validate_source(active, !active->source_from_path);
+            if (active->cascade)
+                prepare_cascade_steps(active);
             if (!active->source_from_path) validate_targets(active, MY_FALSE);
             /* Mapping allocations charge the submitting owner. This native
              * pass invokes no LPC and restores the idle backend context.
@@ -2772,7 +3939,8 @@ program_update_process (void)
                 preparation_guard_active = MY_TRUE;
                 request_failure(active, "COMPILE_FAILED", "Candidate compilation failed.");
                 compile_update_candidate(active->roots[UPDATE_ORIGIN].u.str,
-                                         active->source_program, &active->candidate);
+                                         active->source_program, &active->candidate,
+                                         active->loaded_parents);
 #if defined(DEBUG) && defined(BLUEPRINT_UPDATE_TESTING)
                 report_test_countdown = -1;
 #endif
@@ -2794,6 +3962,7 @@ program_update_process (void)
                 validate_targets(active, MY_FALSE);
                 if (!active->candidate)
                     errorf("update_blueprint(): candidate compilation failed.\n");
+                validate_cascade_candidate_order(active);
                 request_bytes(active, active->candidate->total_size);
                 request_failure(active, "PREPARATION_PENDING", "Blueprint preparation has not completed.");
                 PIPELINE_TEST_STEP(active, "retained candidate and final cohort", MY_TRUE);
@@ -2825,6 +3994,7 @@ program_update_process (void)
                 errorf("update_blueprint(): memory pressure preparing defaults.\n");
             set_stack_gap_guard(&preparation_guard);
             preparation_guard_active = MY_TRUE;
+            prepare_update_cohort(active);
             describe_runtime(active);
             if (!strcmp(active->failure_code, "PREPARATION_PENDING"))
             {
@@ -2899,6 +4069,12 @@ program_update_process (void)
             free_request(active);
         else
         {
+            program_update_request_t *finished = active;
+            program_update_request_t *root = finished->cascade_parent
+                                             ? finished->cascade_parent
+                                             : finished;
+            program_update_request_t *next = finished->cascade_next;
+
             set_stack_gap_guard(&preparation_guard);
             release_inputs(active);
             clear_state();
@@ -2906,6 +4082,31 @@ program_update_process (void)
             active->busy = MY_FALSE;
             active->terminal = MY_TRUE;
             if (!active->committed) active->completed_at = report_time();
+            if (root->cascade)
+            {
+                if (finished->committed && next)
+                {
+                    next->work_next = batch;
+                    batch = next;
+                    root->busy = MY_TRUE;
+                }
+                else
+                {
+                    if (!finished->committed)
+                        for (; next; next = next->cascade_next)
+                        {
+                            next->busy = MY_TRUE;
+                            next->cascade_not_run = MY_TRUE;
+                            set_stack_gap_guard(&preparation_guard);
+                            release_inputs(next);
+                            set_stack_gap_guard(previous_preparation_guard);
+                            next->busy = MY_FALSE;
+                            next->terminal = MY_TRUE;
+                            next->completed_at = report_time();
+                        }
+                    root->busy = MY_FALSE;
+                }
+            }
         }
         active = NULL;
         max_array_size = saved_array;
@@ -2940,7 +4141,11 @@ program_update_owner_destructed (object_t *owner)
     while (owner->program_updates)
     {
         program_update_request_t *request = owner->program_updates;
+        program_update_request_t *step;
+
         unlink_owner(request);
+        for (step = request->cascade_next; step; step = step->cascade_next)
+            step->owner = NULL;
         if (request->committed)
             continue;
         if (request->busy || cleanup_depth)
@@ -3053,7 +4258,10 @@ program_update_count_refs (void)
     for (request = requests; request; request = request->next)
     {
         note_malloced_block_ref(request);
+        if (request->cohort) note_pointer_table_refs(request->cohort);
         if (request->diagnostics) note_malloced_block_ref(request->diagnostics);
+        assert(!request->cascade_scan);
+        assert(!request->cascade_scan_bytes);
         count_ref_in_vector(request->roots, UPDATE_NUM_ROOTS);
         for (program_update_variables_t *stage = request->variables; stage; stage = stage->next)
         {

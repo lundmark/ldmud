@@ -313,7 +313,8 @@ program_schema_test_defaults (program_t *source, svalue_t *root)
         fixture.program.schema_defaults = (bytecode_p)&fixture.program;
         RESET_BUDGET();
         NATIVE_REQUIRE(program_schema_compare(&old, &fixture.program, root,
-                                               &budget, NULL, MY_FALSE));
+                                               &budget, NULL, MY_FALSE,
+                                               MY_FALSE));
         free_svalue(root);
         put_number(root, 0);
         {
@@ -322,18 +323,21 @@ program_schema_test_defaults (program_t *source, svalue_t *root)
             retained.type.t_flags ^= TYPE_MOD_PRIVATE;
             RESET_BUDGET();
             NATIVE_REQUIRE(!program_schema_compare(&old, &fixture.program, root,
-                                                    &budget, NULL, MY_FALSE));
+                                                    &budget, NULL, MY_FALSE,
+                                                    MY_FALSE));
             free_svalue(root);
             put_number(root, 0);
             RESET_BUDGET();
             NATIVE_REQUIRE(program_schema_compare(&old, &fixture.program, root,
-                                                   &budget, NULL, MY_TRUE));
+                                                   &budget, NULL, MY_TRUE,
+                                                   MY_FALSE));
             free_svalue(root);
             put_number(root, 0);
             RESET_BUDGET();
             budget.work = 0;
             NATIVE_REQUIRE(!program_schema_compare(&old, &fixture.program, root,
-                                                    &budget, NULL, MY_TRUE));
+                                                    &budget, NULL, MY_TRUE,
+                                                    MY_FALSE));
             free_svalue(root);
             put_number(root, 0);
             old.variables = fixture.variables;
@@ -343,13 +347,15 @@ program_schema_test_defaults (program_t *source, svalue_t *root)
         fixture.program.blueprint = source->blueprint;
         RESET_BUDGET();
         NATIVE_REQUIRE(program_schema_compare(&old, &fixture.program, root,
-                                               &budget, NULL, MY_FALSE));
+                                               &budget, NULL, MY_FALSE,
+                                               MY_FALSE));
         free_svalue(root);
         put_number(root, 0);
         fixture.variables[0].type.t_flags = VAR_INITIALIZED;
         RESET_BUDGET();
         NATIVE_REQUIRE(!program_schema_compare(&old, &fixture.program, root,
-                                                &budget, NULL, MY_FALSE));
+                                                &budget, NULL, MY_FALSE,
+                                                MY_FALSE));
         free_svalue(root);
         put_number(root, 0);
     }

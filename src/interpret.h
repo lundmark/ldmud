@@ -417,6 +417,8 @@ extern void check_a_lot_ref_counts(program_t *search_prog);
 
 // signal handler for profiling (SIGPROF)
 extern void handle_profiling_signal(int ignored);
+extern mp_int elapsed_time_since(const struct timeval *start);
+extern void update_profiling_timer(void);
 extern Bool set_profiling_time_limit(mp_int limit);
 extern mp_int get_profiling_time_limit();
 

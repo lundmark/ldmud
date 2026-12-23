@@ -3,8 +3,9 @@ CONCEPT
 
 DESCRIPTION
         update_blueprint() changes programs and variable layouts of existing
-        ordinary LPC objects. It preserves object identity, retained live
-        values, inventory/environment links, heartbeats, and callouts. The
+        LPC objects, including connected interactives and members of shadow
+        chains. It preserves object identity, retained live values,
+        inventory/environment links, heartbeats, and callouts. The
         complete selected cohort is prepared before any program is installed.
         A precommit incompatibility leaves that cohort unchanged.
 
@@ -42,12 +43,31 @@ DESCRIPTION
         and Python function/variable iterators (even exhausted ones) remain
         blockers. Lightweight objects and their handles are not migrated.
 
-        Only ordinary blueprints and same-family ordinary clones qualify.
-        Interactive, shadowing, shadowed, replaced, virtual, master, primary
-        and backup simul-efun objects are excluded. Pending replace_program()
-        work anywhere in the family conflicts with the request. These checks
-        apply again at execution; creating an unsupported dependency after
-        submission can make the deferred attempt fail.
+        Interactive connections retain pending input_to handlers, including
+        string function names and supported named closures, closure prompts,
+        modify_command objects, editor sessions, snoop links, command/action
+        sentences, heartbeats, and callouts. These references use the same
+        named-handle and live-closure validation as ordinary object state;
+        an inline closure retained by an interactive remains a LIVE_CLOSURE
+        blocker. After installation, catch_tell discovery is re-enabled for
+        every interactive updated directly or present in an affected shadow
+        chain.
+
+        Blueprints and same-family clones qualify whether they are interactive,
+        shadowing, or shadowed. Every shadow in an affected chain is checked
+        against the shadowed base object, using both resulting programs and
+        their inherited functions. A no_shadow base or a nomask base function
+        defined by any shadow rejects the complete cohort as
+        SHADOW_INCOMPATIBLE. This accounts for several chain members being
+        updated together and is repeated at final precommit validation. The
+        master's query_allow_shadow() (and any victim query_prevent_shadow()
+        check it performs) is not called again for an existing chain.
+
+        Replaced, virtual, master, primary and backup simul-efun objects remain
+        excluded. Pending replace_program() work anywhere in the family
+        conflicts with the request. These checks apply again at execution;
+        creating an unsupported dependency after submission can make the
+        deferred attempt fail.
 
 SOURCE AND SELECTION
         A string source names an already loaded blueprint. The driver pins
@@ -56,6 +76,62 @@ SOURCE AND SELECTION
         The new candidate becomes public only on successful installation.
         The source blueprint always participates in this mode, including
         update_blueprint(path, ({})), which selects no clones.
+
+        A path-source request may pass (["loaded_parents":1]) as its third
+        argument. Its private candidate then uses each named parent's currently
+        loaded blueprint's current program, even when that blueprint is
+        replaced, replacing, or virtual. It falls back to the captured program
+        when no blueprint is loaded and never loads a missing parent. Across
+        changed graphs, normal inherit identity uses parent name plus same-name
+        source occurrence, while virtual declarations use their shared named
+        anchor. This makes distinct-inherit reorder/add/remove and changed
+        parent generations translatable without changing the legacy mode.
+        Direct normal/virtual kind changes and a same-named declaration whose
+        path changes within the same declaring program are refused. A
+        declaration moved to another declaring program is removed and added
+        with its default. Kind changes below the first inherit level are not
+        checked separately. Mapped inheritance
+        (MAPPED_INHERITANCE_UNSUPPORTED) and unproven struct layouts
+        (STRUCT_LAYOUT_CHANGED) are refused; an explicit inherited-program
+        closure into a replaced parent program is refused with
+        HANDLE_DECLARATION_REMOVED. Lightweight
+        objects are ignored and retain their old programs. Empty options and
+        loaded_parents zero retain captured-parent behavior.
+
+        A path-source request may instead pass (["cascade":1]) with targets
+        0. Cascade implies loaded_parents. At admission the driver walks the
+        loaded ordinary object list once and discovers every family whose
+        loaded or inherited programs, from any generation, directly inherit
+        the canonical root family name or another discovered family name. It
+        asks the master once with
+        privilege_violation("update_blueprint_cascade", caller, root,
+        programs), where root and the sorted programs array contain canonical
+        load names. The complete family set remains reserved until the request
+        ends.
+
+        At execution the driver rediscovers the set before changing anything;
+        a different set fails with CASCADE_CHANGED. It then runs the ordinary
+        loaded-parent single-family path for the root and dependents in
+        parents-first order, breaking equal-distance ties by name. Every step
+        commits before its children compile against the newly installed
+        parent. After compilation, a candidate which inherits a cascade family
+        whose step has not run fails with CASCADE_ORDER_CHANGED before it is
+        installed. The first failed step stops the cascade. Earlier commits
+        stay installed and later steps are not run; this is not a multi-family
+        atomic transaction. All work occurs in the same backend tick. Discovery
+        and every step share one request-byte allowance, one schema/runtime/
+        identity work allowance, and one variable-slot allowance for the whole
+        cascade. Discovery also obeys the object/program scan limit, including
+        dependent-object classification; its temporary storage is charged
+        until the scan is released.
+
+        Admission refuses a cascade over its configured family cap, an
+        inherited intermediate without a loaded blueprint, an unsupported
+        dependent object, pending replace_program() work, or an already
+        reserved family. Swapped program and variable information needed for
+        discovery is restored or the request fails with SWAP_FAILED.
+        Lightweight objects are not part of discovery and retain their old
+        programs.
 
         An object source uses that loaded blueprint's exact current program
         as its candidate. It does not compile another program or implicitly
@@ -80,12 +156,14 @@ SOURCE AND SELECTION
         efun substitutes for the report's actual migration cohort counts.
 
 REQUEST LIFETIME AND AUTHORITY
-        There are exactly two driver efuns: update_blueprint(source[,targets])
+        There are exactly two driver efuns:
+        update_blueprint(source[,targets[,options]])
         returns a positive ID, and update_blueprint_result(id) observes it.
         There is no public prepare, queue, commit, cancel, or discard operation.
         Invalid admission raises before an ID exists. The driver calls
         privilege_violation("update_blueprint", caller, source, targets) and
-        revalidates identities and limits after that hook. The requesting
+        revalidates identities and limits after that hook. Cascade uses the
+        single cascade-specific approval described above instead. The requesting
         object owns the ID; only it or the master may read the driver report.
         A wizard who initiated a mudlib command is not automatically that owner.
 
@@ -115,7 +193,8 @@ DIAGNOSTICS
         top-level fields. Nested arrays/mappings are fresh independent copies;
         mutating a result cannot change another result or the driver's cache.
         Terminal evidence contains only copied native data, never object,
-        program, closure, or Python references.
+        program, closure, or Python references. Cascade reports alone add a
+        fourteenth field, steps, containing the ordered per-family outcomes.
 
         The first error preserves the primary failure. Later rows include
         compiler evidence, shared generation/schema blockers, and per-instance
@@ -124,6 +203,9 @@ DIAGNOSTICS
         and explicit dispatch when needed. Removed-variable evidence remains
         available on completed and ordinarily failed requests. A completed
         schema pass also survives a later diagnostic allocation failure.
+        SHADOW_INCOMPATIBLE instance rows identify the shadow whose resulting
+        program violates the base object's no_shadow or nomask rules. A nomask
+        row also names the clashing function.
 
         Independent safe reasons are collected after ordinary incompatibility.
         Diagnostics are bounded, not an unqualified exhaustive scan after an
@@ -142,17 +224,21 @@ LIMITS
           --with-blueprint-update-variable-slots=1000000
           --with-blueprint-update-bytes=67108864
           --with-blueprint-update-literal-depth=64
+          --with-blueprint-update-cascade-programs=64
 
         A canonical family may have only one in-flight request, even with
         disjoint explicit selections. Target limits count unique clones;
         raw array input and all-mode traversal have a separate scan bound.
-        Variable limits include new staging and old retirement slots. The
-        byte allowance covers retained preparation, report data, checked
-        diagnostic scratch, and conservative bookkeeping; it is per request,
-        not a global reservation. Temporary compilation and LPC values also
-        obey ordinary driver limits.
+        Variable limits include new staging and old retirement slots. They are
+        per single-family request or per whole cascade. The byte allowance
+        covers retained preparation, report data, checked
+        diagnostic scratch, and conservative bookkeeping; it is per
+        single-family request or per whole cascade, not a global reservation.
+        Temporary compilation and LPC values also obey ordinary driver limits.
 
-        The shared schema/runtime/identity budget is 1000000 work steps.
+        The schema/runtime/identity budget is 1000000 work steps per
+        single-family request or per whole cascade. Cascade admission and
+        execution discovery consume that same work allowance as its steps.
         Schema inheritance traversal has depth bound 64 and occurrence-path
         storage of 2048 bytes. Named identity has a 4096-byte internal
         representability bound; its private encoding is not a public field.

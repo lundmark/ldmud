@@ -1859,6 +1859,7 @@ typedef struct compile_check_context_s
     size_t max_programs;
     program_t *expected; /* Borrowed from the globally rooted update request. */
     lpctype_context_t types;
+    Bool loaded_parents;
     Bool callback_failed;
     Bool resource_failed;
     compile_check_diag_t emergency; /* Reserved before entering the parser. */
@@ -2044,16 +2045,30 @@ compile_update_callback_failed (void)
 program_t *
 compile_update_find_program (string_t *name)
 
-/* Resolve only programs in the exact captured source graph. A name shared
- * by different generations is ambiguous; never select an ambient object.
- * The expected root independently owns every parent throughout hooks.
+/* Legacy mode resolves only the exact captured source graph. Loaded-parent
+ * mode first borrows the program currently run by the loaded blueprint. That
+ * pointer remains valid through epilog: programs are freed only after their
+ * destructed objects are reaped by the backend. The expected root owns every
+ * fallback parent throughout the compiler hooks.
  */
 
 {
     program_t *expected = active_compile_check_context->expected;
     program_t *found = NULL;
-    const char *normalized = make_name_sane(get_txt(name), false, true);
+    object_t *blueprint = active_compile_check_context->loaded_parents
+                          ? find_object(name) : NULL;
+    const char *normalized;
     size_t i;
+    if (blueprint)
+    {
+        if (O_PROG_SWAPPED(blueprint) && load_ob_from_swap(blueprint) < 0)
+        {
+            active_compile_check_context->resource_failed = MY_TRUE;
+            return NULL;
+        }
+        return blueprint->prog;
+    }
+    normalized = make_name_sane(get_txt(name), false, true);
     if (!normalized)
         return NULL;
     for (i = 0; i < expected->num_inherited; i++)
@@ -2813,7 +2828,8 @@ cleanup:
 #ifdef USE_BLUEPRINT_UPDATE
 /*-------------------------------------------------------------------------*/
 void
-compile_update_candidate (string_t *origin, program_t *expected, program_t **result)
+compile_update_candidate (string_t *origin, program_t *expected,
+                          program_t **result, Bool loaded_parents)
 
 /* Compile one source file without object registration or type publication.
  * The caller roots expected independently. Transfer the successful program
@@ -2824,6 +2840,7 @@ compile_update_candidate (string_t *origin, program_t *expected, program_t **res
     compile_check_cleanup_t *cleanup = push_compile_check_cleanup();
     assert(*result == NULL);
     cleanup->ctx.expected = expected;
+    cleanup->ctx.loaded_parents = loaded_parents;
     cleanup->ctx.emergency.file = ref_mstring(origin);
     cleanup->ctx.emergency.message = new_unicode_mstring(
         "Insufficient resources while compiling update candidate.");
@@ -5987,6 +6004,46 @@ f_check_compile (svalue_t *sp)
 } /* f_check_compile() */
 
 /*-------------------------------------------------------------------------*/
+enum shadow_program_result
+validate_shadow_programs (program_t *shadow, program_t *victim,
+                          string_t **function)
+
+/* Check the program rules for an existing or proposed shadow pair.
+ * Both function name tables include inherited visible functions.
+ */
+
+{
+    int i, j;
+
+    *function = NULL;
+    if (victim->flags & P_NO_SHADOW)
+        return SHADOW_PROGRAM_NO_SHADOW;
+
+    for (i = shadow->num_function_names; --i >= 0; )
+    {
+        string_t *name = get_function_header(shadow, shadow->function_names[i])->name;
+
+        if ( (j = find_function(name, victim)) >= 0 )
+        {
+            funflag_t flags = victim->functions[j];
+
+            if (flags & NAME_CROSS_DEFINED)
+            {
+                j += CROSSDEF_NAME_OFFSET(flags);
+                flags |= victim->functions[j];
+            }
+            if (flags & TYPE_MOD_NO_MASK)
+            {
+                *function = name;
+                return SHADOW_PROGRAM_NOMASK;
+            }
+        }
+    }
+
+    return SHADOW_PROGRAM_VALID;
+} /* validate_shadow_programs() */
+
+/*-------------------------------------------------------------------------*/
 static Bool
 validate_shadowing (object_t *ob)
 
@@ -5996,9 +6053,10 @@ validate_shadowing (object_t *ob)
  */
 
 {
-    int i, j;
     object_t *cob;
     program_t *shadow, *victim;
+    string_t *function;
+    enum shadow_program_result result;
     svalue_t *ret;
 
     assert(current_object.type == T_OBJECT); /* f_shadow() will make sure. */
@@ -6014,7 +6072,8 @@ validate_shadowing (object_t *ob)
 
     victim = ob->prog;
 
-    if (victim->flags & P_NO_SHADOW)
+    result = validate_shadow_programs(shadow, victim, &function);
+    if (result == SHADOW_PROGRAM_NO_SHADOW)
         errorf("shadow '%s' on '%s': Can't shadow a 'no_shadow' program.\n"
              , get_txt(cob->name), get_txt(ob->name));
 
@@ -6043,19 +6102,9 @@ validate_shadowing (object_t *ob)
         errorf("shadow '%s' on '%s': Can't shadow self.\n"
              , get_txt(cob->name), get_txt(ob->name));
 
-    /* Make sure that we don't shadow 'nomask' functions.
-     */
-    for (i = shadow->num_function_names; --i >= 0; )
-    {
-        string_t *name = get_function_header(shadow, shadow->function_names[i])->name;
-
-        if ( (j = find_function(name, victim)) >= 0
-         && victim->functions[j] & TYPE_MOD_NO_MASK )
-        {
-            errorf("shadow '%s' on '%s': Illegal to shadow 'nomask' function '%s'.\n"
-                 , get_txt(ob->name), get_txt(cob->name), get_txt(name));
-        }
-    }
+    if (result == SHADOW_PROGRAM_NOMASK)
+        errorf("shadow '%s' on '%s': Illegal to shadow 'nomask' function '%s'.\n"
+             , get_txt(cob->name), get_txt(ob->name), get_txt(function));
 
     push_ref_object(inter_sp, ob, "shadow");
     ret = apply_master(STR_QUERY_SHADOW, 1);

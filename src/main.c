@@ -61,6 +61,7 @@ static char *async_io_helper;
 #include "gcollect.h"
 #include "interpret.h"
 #include "lex.h"
+#include "lpc_profiler.h"
 #include "mapping.h"
 #include "mempools.h"
 #include "mregex.h"
@@ -756,6 +757,7 @@ orderly_shutdown:
     } while(0);
 
     /* Mandatory cleanups - see also simulate::fatal() */
+    lpc_profiler_cleanup();
 #ifdef USE_ASYNC_IO
     async_io_cleanup();
     free(async_io_helper);

@@ -56,6 +56,7 @@ typedef struct schema_compare_s
     schema_budget_t *budget;
     vector_t *prepared;       /* Request-rooted literal source additions only. */
     Bool preparing_blueprint;
+    Bool loaded_parents;      /* Stable named source-edge occurrences. */
     Bool identity_only;        /* Nonallocating closure-construction query. */
     vector_t *source_defaults; /* Borrowed, rooted source-only descriptions. */
 } schema_compare_t;
@@ -171,24 +172,71 @@ spend_work (schema_compare_t *ctx)
     return MY_FALSE;
 } /* spend_work() */
 
+static int
+source_edge_occurrence (schema_compare_t *ctx, const program_t *owner,
+                        int index)
+
+/* Return the same-name occurrence among source-level edges. EXTRA entries
+ * are compiler aliases and never consume a source occurrence.
+ */
+{
+    const inherit_t *edge = owner->inherit + index;
+    int occurrence = 0;
+
+    for (int i = 0; i < index; i++)
+    {
+        const inherit_t *previous = owner->inherit + i;
+
+        if (!spend_work(ctx))
+            return -1;
+        if (previous->inherit_depth == 1
+         && previous->inherit_type != INHERIT_TYPE_EXTRA
+         && mstreq(previous->prog->name, edge->prog->name))
+            occurrence++;
+    }
+    return occurrence;
+} /* source_edge_occurrence() */
+
 static Bool
-edge_path (schema_identity_t *identity, const inherit_t *edge, int ordinal)
+edge_path (schema_compare_t *ctx, schema_identity_t *identity,
+           const program_t *owner, const inherit_t *edge, int index,
+           int ordinal)
 
 /* Append a direct normal-edge occurrence or reset to a shared virtual
  * anchor. A fixed-size path bounds compiler-generated inheritance depth.
  */
 {
     size_t used = strlen(identity->path);
+    const char *name = NULL;
+    size_t len = 0;
     int length;
-    if (edge->inherit_type == INHERIT_TYPE_NORMAL)
-        length = snprintf(identity->path + used, sizeof(identity->path) - used,
-                          "/n%d", ordinal);
-    else
+
+    if (ctx->loaded_parents || edge->inherit_type != INHERIT_TYPE_NORMAL)
     {
-        const char *name = get_txt(edge->prog->name);
-        size_t len = mstrsize(edge->prog->name);
+        name = get_txt(edge->prog->name);
+        len = mstrsize(edge->prog->name);
         if (len >= 2 && name[len-2] == '.' && name[len-1] == 'c')
             len -= 2;
+    }
+    if (edge->inherit_type == INHERIT_TYPE_NORMAL)
+    {
+        if (ctx->loaded_parents)
+        {
+            int occurrence = source_edge_occurrence(ctx, owner, index);
+
+            if (occurrence < 0)
+                return MY_FALSE;
+            length = snprintf(identity->path + used,
+                              sizeof(identity->path) - used,
+                              "/n:/%.*s:%d", (int)len, name, occurrence);
+        }
+        else
+            length = snprintf(identity->path + used,
+                              sizeof(identity->path) - used,
+                              "/n%d", ordinal);
+    }
+    else
+    {
         used = 0;
         length = snprintf(identity->path, sizeof(identity->path), "v:/%.*s",
                           (int)len, name);
@@ -236,9 +284,10 @@ variable_identity (schema_compare_t *ctx, const program_t *prog, int slot,
             continue;
         if (slot < start || slot >= start + size)
             continue;
-        if (!edge_path(identity, edge, direct))
+        if (!edge_path(ctx, identity, prog, edge, i, direct))
         {
-            blocker(ctx, "SCHEMA_DEPTH_LIMIT", NULL);
+            if (!ctx->work_exhausted)
+                blocker(ctx, "SCHEMA_DEPTH_LIMIT", NULL);
             return MY_FALSE;
         }
         return variable_identity(ctx, edge->prog,
@@ -287,9 +336,10 @@ function_identity (schema_compare_t *ctx, const program_t *prog, int slot,
             if (prog->inherit[i].inherit_depth == 1)
                 ordinal++;
         }
-        if (!edge_path(identity, edge, ordinal))
+        if (!edge_path(ctx, identity, prog, edge, index, ordinal))
         {
-            blocker(ctx, "SCHEMA_DEPTH_LIMIT", NULL);
+            if (!ctx->work_exhausted)
+                blocker(ctx, "SCHEMA_DEPTH_LIMIT", NULL);
             return MY_FALSE;
         }
         return function_identity(ctx, edge->prog, slot - edge->function_index_offset,
@@ -316,16 +366,18 @@ same_identity (const schema_identity_t *left, const schema_identity_t *right)
 size_t
 program_schema_named_key (const program_t *prog, int slot,
                           const program_t *inherited, Bool variable,
-                          char *key, schema_budget_t *budget)
+                          char *key, schema_budget_t *budget,
+                          Bool loaded_parents)
 
-/* Use the same declaration resolver as migration. Explicit inherited
- * dispatch follows the physical inherit blocks before resolving overrides,
- * exactly as closure dispatch does. The occurrence remains rooted at the
- * execution object's program, even when the declaring parent is shared.
+/* Use the same declaration resolver as migration. Legacy explicit inherited
+ * dispatch follows physical inherit blocks; loaded-parent dispatch follows
+ * stable source edges. The occurrence remains rooted at the execution
+ * object's program, even when the declaring parent is shared.
  */
 {
     schema_identity_t id = { .path = "$" };
-    schema_compare_t ctx = { .budget = budget, .identity_only = MY_TRUE };
+    schema_compare_t ctx = { .budget = budget, .loaded_parents = loaded_parents,
+                             .identity_only = MY_TRUE };
     function_t *head;
     size_t length, used;
     int depth = 0;
@@ -345,25 +397,36 @@ program_schema_named_key (const program_t *prog, int slot,
             edge = search_function_inherit(prog, slot);
             if (edge == prog->inherit + prog->num_inherited)
                 return 0;
-            /* Explicit closures preserve the function-table entry route,
-             * even when several virtual entries reach one shared declaring
-             * program. The graph fixes these edge ordinals; root offsets
-             * can move. Do not apply edge_path's virtual canonicalization
-             * to this separate dispatch identity.
+            /* In legacy mode explicit closures preserve the function-table
+             * entry route, even when several virtual entries reach one shared
+             * declaring program. Loaded mode intentionally uses the stable
+             * source path, so shared virtual routes may resolve as ambiguous.
              */
-            used = strlen(dispatch);
-            int written = snprintf(dispatch + used, sizeof(dispatch) - used,
-                                   "/%d", (int)(edge - prog->inherit));
-            if (written < 0 || (size_t)written >= sizeof(dispatch) - used)
-                return 0;
+            if (!loaded_parents)
+            {
+                used = strlen(dispatch);
+                int written = snprintf(dispatch + used,
+                                       sizeof(dispatch) - used, "/%d",
+                                       (int)(edge - prog->inherit));
+                if (written < 0
+                 || (size_t)written >= sizeof(dispatch) - used)
+                    return 0;
+            }
             for (const inherit_t *p = prog->inherit; p < edge; p++)
             {
                 if (!spend_work(&ctx)) return 0;
                 if (p->inherit_depth == 1) ordinal++;
             }
-            if (!edge_path(&id, edge, ordinal)) return 0;
+            if (!edge_path(&ctx, &id, prog, edge,
+                           (int)(edge - prog->inherit), ordinal)) return 0;
             slot -= edge->function_index_offset;
             prog = edge->prog;
+        }
+        if (loaded_parents)
+        {
+            if (strlen(id.path) >= sizeof(dispatch))
+                return 0;
+            strcpy(dispatch, id.path);
         }
     }
     if (!variable)
@@ -890,6 +953,115 @@ graph_compatible (schema_compare_t *ctx, const program_t *old, const program_t *
     return MY_TRUE;
 } /* graph_compatible() */
 
+static const inherit_t *
+find_source_edge (schema_compare_t *ctx, const program_t *owner,
+                  string_t *name, int occurrence)
+
+/* Find a direct source edge by parent name and same-name occurrence. */
+{
+    for (int i = 0; i < owner->num_inherited; i++)
+    {
+        const inherit_t *edge = owner->inherit + i;
+
+        if (!spend_work(ctx))
+            return NULL;
+        if (edge->inherit_depth != 1
+         || edge->inherit_type == INHERIT_TYPE_EXTRA
+         || !mstreq(edge->prog->name, name))
+            continue;
+        if (!occurrence--)
+            return edge;
+    }
+    return NULL;
+} /* find_source_edge() */
+
+static void
+loaded_edge_blocker (schema_compare_t *ctx, const char *code,
+                     const inherit_t *old, const inherit_t *next)
+
+/* Add the available stable source-edge identities to a blocker row. */
+{
+    int count = ctx->num_blockers;
+    mapping_t *record;
+
+    blocker(ctx, code, NULL);
+    if (ctx->num_blockers == count)
+        return;
+    record = ctx->blockers->item[count].u.map;
+    if (old)
+    {
+        canonical_name(field(record, "old_parent"), old->prog->name);
+        put_number(field(record, "old_parent_generation"),
+                   old->prog->schema_generation);
+    }
+    if (next)
+    {
+        canonical_name(field(record, "candidate_parent"), next->prog->name);
+        put_number(field(record, "candidate_parent_generation"),
+                   next->prog->schema_generation);
+    }
+} /* loaded_edge_blocker() */
+
+static Bool
+graph_compatible_loaded (schema_compare_t *ctx, const program_t *old,
+                         const program_t *next)
+
+/* Rebuilt or reordered parents are matched by stable source-edge identity. */
+{
+    Bool compatible = MY_TRUE;
+
+    if (!old->schema_generation || !next->schema_generation)
+    {
+        blocker(ctx, "MISSING_SCHEMA_METADATA", NULL);
+        return MY_FALSE;
+    }
+    if (!mstreq(old->name, next->name))
+    {
+        graph_blocker(ctx, "INHERITANCE_CHANGED", old, next, -1);
+        return MY_FALSE;
+    }
+    for (int side = 0; side < 2; side++)
+    {
+        const program_t *program = side ? next : old;
+
+        for (int i = 0; i < program->num_inherited; i++)
+        {
+            if (!spend_work(ctx))
+                return MY_FALSE;
+            if (program->inherit[i].inherit_mapped)
+            {
+                loaded_edge_blocker(ctx, "MAPPED_INHERITANCE_UNSUPPORTED",
+                                    side ? NULL : program->inherit + i,
+                                    side ? program->inherit + i : NULL);
+                compatible = MY_FALSE;
+            }
+        }
+    }
+    for (int i = 0; i < old->num_inherited; i++)
+    {
+        const inherit_t *before = old->inherit + i;
+        const inherit_t *after;
+        int occurrence;
+
+        if (before->inherit_depth != 1
+         || before->inherit_type == INHERIT_TYPE_EXTRA)
+            continue;
+        occurrence = source_edge_occurrence(ctx, old, i);
+        if (occurrence < 0)
+            return MY_FALSE;
+        after = find_source_edge(ctx, next, before->prog->name, occurrence);
+        if (!after)
+            continue;
+        if ((before->inherit_type == INHERIT_TYPE_NORMAL)
+         != (after->inherit_type == INHERIT_TYPE_NORMAL))
+        {
+            loaded_edge_blocker(ctx, "INHERIT_KIND_CHANGED", before, after);
+            compatible = MY_FALSE;
+        }
+    }
+    return compatible;
+} /* graph_compatible_loaded() */
+
 static Bool
 struct_compatible (schema_compare_t *ctx, const struct_type_t *a,
                    const struct_type_t *b, int depth)
@@ -927,6 +1099,56 @@ trim (svalue_t *root, int count)
     put_array(root, array);
 } /* trim() */
 
+static int
+identity_present (schema_compare_t *ctx, program_t *program,
+                  const schema_identity_t *identity)
+
+/* Return one when <program> contains <identity>, zero when it does not, and
+ * -1 when bounded identity discovery failed.
+ */
+{
+    for (int i = 0; i < program->num_variables; i++)
+    {
+        schema_identity_t other = { .path = "$" };
+
+        if (!variable_identity(ctx, program, i, &other, 0))
+            return -1;
+        if (other.declared && same_identity(identity, &other))
+            return 1;
+    }
+    return 0;
+} /* identity_present() */
+
+static int
+changed_declaration_identity (schema_compare_t *ctx, program_t *old,
+                              program_t *next,
+                              const schema_identity_t *identity)
+
+/* A removed declaration changed identity only when a newly introduced path
+ * has the same declaration name in the same declaring program.
+ */
+{
+    for (int i = 0; i < next->num_variables; i++)
+    {
+        schema_identity_t other = { .path = "$" };
+        int present;
+
+        if (!variable_identity(ctx, next, i, &other, 0))
+            return -1;
+        if (!other.declared
+         || !mstreq(identity->program->name, other.program->name)
+         || !mstreq(identity->name, other.name)
+         || same_identity(identity, &other))
+            continue;
+        present = identity_present(ctx, old, &other);
+        if (present < 0)
+            return -1;
+        if (!present)
+            return 1;
+    }
+    return 0;
+} /* changed_declaration_identity() */
+
 static Bool
 compare_variables (schema_compare_t *ctx, program_t *old, program_t *next)
 
@@ -960,6 +1182,8 @@ compare_variables (schema_compare_t *ctx, program_t *old, program_t *next)
                 blocker(ctx, "UNMATCHABLE_VARIABLE", &id);
                 continue;
             }
+            /* Loaded identities are unique by normal parent occurrence;
+             * differing virtual layouts were already refused as mapped. */
             for (j = 0; j < b->num_variables; j++)
             {
                 schema_identity_t other = { .path = "$" };
@@ -1008,7 +1232,25 @@ compare_variables (schema_compare_t *ctx, program_t *old, program_t *next)
                     }
                 }
                 else
+                {
                     declaration(&removed->u.vec->item[removals++], &id, i, -1);
+                    if (ctx->loaded_parents)
+                    {
+                        int changed = changed_declaration_identity(ctx, old,
+                                                                  next, &id);
+
+                        if (changed < 0)
+                        {
+                            defaults_ready = MY_FALSE;
+                            goto finish;
+                        }
+                        if (changed)
+                        {
+                            blocker(ctx, "DECLARATION_IDENTITY_CHANGED", &id);
+                            defaults_ready = MY_FALSE;
+                        }
+                    }
+                }
             }
             else if (!side)
             {
@@ -1199,7 +1441,7 @@ finish:
 static Bool
 compare_schema (program_t *old, program_t *candidate, svalue_t *result,
                 schema_budget_t *budget, vector_t *prepared, Bool preparing_blueprint,
-                vector_t *source_defaults)
+                vector_t *source_defaults, Bool loaded_parents)
 
 /* Build a nonmutating map and blockers for one actual old generation.
  * The caller owns both program pins and the rooted zero result. No program
@@ -1231,6 +1473,7 @@ compare_schema (program_t *old, program_t *candidate, svalue_t *result,
     ctx.budget = budget;
     ctx.prepared = prepared;
     ctx.preparing_blueprint = preparing_blueprint;
+    ctx.loaded_parents = loaded_parents;
     ctx.source_defaults = source_defaults;
     put_number(field(ctx.report, "old_generation"), old->schema_generation);
     put_number(field(ctx.report, "candidate_generation"), candidate->schema_generation);
@@ -1239,7 +1482,9 @@ compare_schema (program_t *old, program_t *candidate, svalue_t *result,
     ctx.blockers = blocks->u.vec;
     if (!within_budget)
         blocker(&ctx, "SCHEMA_MEMORY_LIMIT", NULL);
-    if (within_budget && graph_compatible(&ctx, old, candidate))
+    if (within_budget
+     && (loaded_parents ? graph_compatible_loaded(&ctx, old, candidate)
+                        : graph_compatible(&ctx, old, candidate)))
     {
         defaults_ready = compare_variables(&ctx, old, candidate);
         /* The source pass prepares only required additions. Compatibility
@@ -1280,16 +1525,17 @@ finish:
 
 Bool
 program_schema_compare (program_t *old, program_t *candidate, svalue_t *result,
-                        schema_budget_t *budget, vector_t *prepared, Bool preparing_blueprint)
+                        schema_budget_t *budget, vector_t *prepared,
+                        Bool preparing_blueprint, Bool loaded_parents)
 {
     return compare_schema(old, candidate, result, budget, prepared,
-                          preparing_blueprint, NULL);
+                          preparing_blueprint, NULL, loaded_parents);
 }
 
 Bool
-program_schema_compare_blueprint(program_t *old, program_t *candidate,
-                                svalue_t *result, schema_budget_t *budget,
-                                svalue_t *preparation)
+program_schema_compare_blueprint (program_t *old, program_t *candidate,
+                                  svalue_t *result, schema_budget_t *budget,
+                                  svalue_t *preparation, Bool loaded_parents)
 /* Complete source-only compatibility without preparing clone defaults.
  * Both rooted reports use the same pinned pair. The prepass remains the
  * authority for literal/default decisions, including its failure evidence.
@@ -1297,7 +1543,7 @@ program_schema_compare_blueprint(program_t *old, program_t *candidate,
 {
     vector_t *defaults = field(preparation->u.map, "added")->u.vec;
     Bool compatible = compare_schema(old, candidate, result, budget, NULL,
-                                     MY_FALSE, defaults);
+                                     MY_FALSE, defaults, loaded_parents);
     return compatible && !VEC_SIZE(field(preparation->u.map, "blockers")->u.vec);
 }
 

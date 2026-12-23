@@ -2,9 +2,9 @@ Blueprint update validation
 ===========================
 
 The feature is opt-in (--enable-blueprint-update). See
-../concepts/blueprint_updates for the supported ordinary-object scope,
-initializer restrictions, request limits and operator workflow. Interactive
-objects remain rejected; these tests do not establish player-session support.
+../concepts/blueprint_updates for the supported object scope, initializer
+restrictions, request limits and operator workflow. The focused interactive
+and shadow suites establish connected-session and shadow-chain support.
 
 Reproduction
 ------------

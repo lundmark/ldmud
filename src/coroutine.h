@@ -95,6 +95,8 @@ struct coroutine_s
     coroutine_t *awaiter;           /* The coroutine waiting for me.  */
     coroutine_t *awaitee;           /* The coroutine I'm waiting for. */
     svalue_t *last_frame;           /* Last stack frame.              */
+    unsigned int profiler_generation; /* Profiler configuration id.    */
+    void *profiler_result;           /* Profiler result row.            */
     svalue_t variables[];           /* The variables.                 */
 };
 

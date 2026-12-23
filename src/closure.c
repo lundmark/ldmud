@@ -1214,7 +1214,8 @@ closure_get_named_binding (named_binding_t **result, object_t *ob,
             *result = binding;
             return MY_TRUE;
         }
-    size = program_schema_named_key(ob->prog, index, inherited, variable, key, &budget);
+    size = program_schema_named_key(ob->prog, index, inherited, variable, key,
+                                    &budget, MY_FALSE);
     if (!size) return MY_TRUE;
     if (ob->next_named_rank == PUINT_MAX)
         return MY_FALSE;
